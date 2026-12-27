@@ -42,13 +42,16 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
-def validate(manifest, target, revision):
+def validate(manifest, target, revision, development=False):
     require(target in TARGETS and manifest.get("target") == target, "Unexpected target.")
     require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None
             and manifest.get("sourceRevision") == revision, "Unexpected source revision.")
-    require(manifest.get("sourceDirty") is False, "Cloud releases require clean source.")
+    require(manifest.get("sourceDirty") is False or (development and manifest.get("sourceDirty") is True),
+            "Cloud releases require clean source.")
+    require(manifest.get("vaultProtocolVersion") == 1 and manifest.get("supportsSyncAll") is True
+            and manifest.get("guardedVaultWrites") is True, "Guarded vault synchronization is required.")
     require(manifest.get("schemaVersion") == 1 and manifest.get("protocolVersion") == 3
-            and manifest.get("hostVersion") == "0.5.0"
+            and manifest.get("hostVersion") == "0.6.2"
             and manifest.get("upstreamRevision") == UPSTREAM, "Incompatible core identity.")
     executable = NAME + (".exe" if "windows" in target else "")
     require(manifest.get("executable") == executable, "Unexpected executable name.")
@@ -61,9 +64,9 @@ def archive_name(manifest):
     return f"{NAME}-{manifest['hostVersion']}-{manifest['target']}{extension}"
 
 
-def pack(package, output, target, revision):
+def pack(package, output, target, revision, development=False):
     manifest = read_json(package / MANIFEST)
-    validate(manifest, target, revision)
+    validate(manifest, target, revision, development)
     names = [manifest["executable"], MANIFEST, "LICENSE", "RUNTIME.md", "dependencies.txt"]
     for name in names:
         path = package / name
@@ -124,6 +127,7 @@ def main():
     create.add_argument("--package", type=Path, required=True)
     create.add_argument("--output", type=Path, required=True)
     create.add_argument("--target", choices=TARGETS, required=True)
+    create.add_argument("--development", action="store_true", help="Build an offline test archive. Release assembly still requires clean source.")
     create.add_argument("--revision", required=True)
     collect = commands.add_parser("assemble")
     collect.add_argument("--folder", type=Path, required=True)
@@ -131,7 +135,7 @@ def main():
     collect.add_argument("--tag")
     args = parser.parse_args()
     if args.command == "pack":
-        pack(args.package, args.output, args.target, args.revision)
+        pack(args.package, args.output, args.target, args.revision, args.development)
     else:
         assemble(args.folder, args.revision, args.tag)
 

@@ -12,6 +12,8 @@
 //!   another provider issued, which loses the earlier conversation they carry.
 //!
 //! A changed file is backed up in the private store first.
+mod index;
+
 use super::{lifecycle, Host, Result};
 use crate::codex_config::get_codex_config_dir;
 use crate::codex_history_migration as history;
@@ -65,7 +67,8 @@ pub(super) fn handle(host: &Host, params: &Value) -> Result<Value> {
     let thread_id = params["threadId"]
         .as_str()
         .filter(|id| valid_thread_id(id))
-        .ok_or("invalid_params")?;
+        .ok_or("invalid_params")?
+        .to_ascii_lowercase();
     let mode = match params["mode"].as_str() {
         Some("resume") => Mode::Resume,
         Some("rejected") => Mode::Rejected,
@@ -80,12 +83,13 @@ pub(super) fn handle(host: &Host, params: &Value) -> Result<Value> {
             return Ok(skipped("not_official"));
         }
     }
-    let Some(path) = find_rollout(&get_codex_config_dir(), thread_id) else {
+    let home = get_codex_config_dir();
+    let Some(path) = find_rollout(&home, &thread_id) else {
         return Ok(skipped("not_found"));
     };
     let _guard = history::lock_codex_official_history_op();
     let backups = get_app_config_dir().join("backups").join(BACKUP_DIR);
-    let counts = repair_file(&path, mode, &backups)?;
+    let counts = repair_file(&home, &thread_id, &path, mode, &backups)?;
     Ok(json!({
         "repaired": counts.changed(),
         "skipped": if counts.changed() { Value::Null } else { json!("nothing_to_repair") },
@@ -108,7 +112,7 @@ fn valid_thread_id(id: &str) -> bool {
 
 /// Codex names each session file `rollout-<timestamp>-<thread id>.jsonl[.zst]`.
 fn find_rollout(codex_dir: &Path, thread_id: &str) -> Option<PathBuf> {
-    let suffix = format!("-{}.jsonl", thread_id.to_ascii_lowercase());
+    let suffix = format!("-{thread_id}.jsonl");
     let mut found = Vec::new();
     collect(&codex_dir.join("sessions"), &suffix, &mut found, 0, 8);
     collect(
@@ -151,24 +155,46 @@ fn collect(dir: &Path, suffix: &str, found: &mut Vec<PathBuf>, depth: u8, max_de
     }
 }
 
-fn repair_file(path: &Path, mode: Mode, backups: &Path) -> Result<Counts> {
+fn repair_file(
+    home: &Path,
+    thread_id: &str,
+    path: &Path,
+    mode: Mode,
+    backups: &Path,
+) -> Result<Counts> {
     let before = stamp(path)?;
     let text = codex_rollout_file::read_to_string(path).map_err(|_| "session_repair_failed")?;
-    let (rewritten, counts) = repair_text(&text, mode);
+    let (rewritten, counts, offsets) = repair_text(&text, mode);
     if !counts.changed() {
         return Ok(counts);
     }
     // Codex appends to the file while the thread is loaded; never race it.
+    let _writer = index::lock_writer(home, thread_id)?;
     let changed = || stamp(path).map(|now| now != before);
     if changed()? {
         return Err("session_changed");
     }
+    let mut db = index::open(home, thread_id, &text)?;
     backup(path, backups)?;
+    let transaction = db
+        .as_mut()
+        .map(|db| index::rebase(db, thread_id, &offsets))
+        .transpose()?;
     if changed()? {
         return Err("session_changed");
     }
     codex_rollout_file::write_rollout(path, rewritten.as_bytes())
         .map_err(|_| "session_repair_failed")?;
+    if let Some(transaction) = transaction {
+        if transaction.commit().is_err() {
+            // The old index remains in use. Never roll back over an intervening append.
+            if codex_rollout_file::read_to_string(path).is_ok_and(|current| current == rewritten) {
+                codex_rollout_file::write_rollout(path, text.as_bytes())
+                    .map_err(|_| "session_repair_failed")?;
+            }
+            return Err("session_repair_failed");
+        }
+    }
     Ok(counts)
 }
 
@@ -211,7 +237,7 @@ enum Edit {
     Remove,
 }
 
-fn repair_text(text: &str, mode: Mode) -> (String, Counts) {
+fn repair_text(text: &str, mode: Mode) -> (String, Counts, index::Offsets) {
     let lines: Vec<(&str, &str)> = text
         .split_inclusive('\n')
         .map(|segment| match segment.strip_suffix('\n') {
@@ -234,7 +260,11 @@ fn repair_text(text: &str, mode: Mode) -> (String, Counts) {
         .rposition(|value| value.as_ref().is_some_and(|v| v["type"] == "response_item"));
     let mut counts = Counts::default();
     let mut output = String::with_capacity(text.len());
+    let mut offsets = index::Offsets::with_capacity(lines.len() + 1);
+    let mut consumed = 0;
     for (index, ((line, newline), value)) in lines.into_iter().zip(parsed).enumerate() {
+        offsets.push((consumed, output.len()));
+        consumed += line.len() + newline.len();
         let edit = match value {
             Some(value) => repair_line(value, mode, Some(index) == current, &mut counts),
             None => Edit::Keep,
@@ -246,7 +276,8 @@ fn repair_text(text: &str, mode: Mode) -> (String, Counts) {
         }
         output.push_str(newline);
     }
-    (output, counts)
+    offsets.push((text.len(), output.len()));
+    (output, counts, offsets)
 }
 
 fn repair_line(mut line: Value, mode: Mode, current: bool, counts: &mut Counts) -> Edit {
@@ -418,7 +449,7 @@ mod tests {
     #[test]
     fn resume_drops_what_the_official_api_refuses_from_another_providers_turn() {
         let text = deepseek_turn().join("\n") + "\n";
-        let (repaired, counts) = repair_text(&text, Mode::Resume);
+        let (repaired, counts, _) = repair_text(&text, Mode::Resume);
         assert_eq!(counts.reasoning, 1);
         assert_eq!(counts.ids, 2);
         let repaired = lines(&repaired);
@@ -445,7 +476,7 @@ mod tests {
             json!({"type":"compacted","payload":{"message":"","replacement_history":[{"type":"compaction","encrypted_content":"gAAAAABqcompact"}]}}).to_string(),
         ]
         .join("\n");
-        let (repaired, counts) = repair_text(&text, Mode::Resume);
+        let (repaired, counts, _) = repair_text(&text, Mode::Resume);
         assert!(!counts.changed());
         assert_eq!(counts.remaining_compactions, 1);
         assert_eq!(repaired, text);
@@ -460,7 +491,7 @@ mod tests {
             {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"x"}]}
         ]}})
         .to_string();
-        let (repaired, counts) = repair_text(&text, Mode::Resume);
+        let (repaired, counts, _) = repair_text(&text, Mode::Resume);
         assert_eq!(counts.converted_compactions, 1);
         assert_eq!(counts.reasoning, 1);
         assert_eq!(counts.remaining_compactions, 0);
@@ -481,7 +512,7 @@ mod tests {
             item(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]})),
         ]
         .join("\n");
-        let (repaired, counts) = repair_text(&text, Mode::Rejected);
+        let (repaired, counts, _) = repair_text(&text, Mode::Rejected);
         assert_eq!(counts.reasoning, 1);
         assert_eq!(counts.encrypted_parts, 2);
         assert_eq!(counts.replaced_compactions, 0);
@@ -506,7 +537,7 @@ mod tests {
             task.clone(),
         ]
         .join("\n");
-        let (repaired, counts) = repair_text(&text, Mode::Rejected);
+        let (repaired, counts, _) = repair_text(&text, Mode::Rejected);
         assert_eq!(counts.reasoning, 1);
         assert_eq!(counts.encrypted_parts, 0);
         assert_eq!(repaired, task);
@@ -519,7 +550,7 @@ mod tests {
             {"type":"context_compaction"}
         ]}})
         .to_string();
-        let (repaired, counts) = repair_text(&text, Mode::Compaction);
+        let (repaired, counts, _) = repair_text(&text, Mode::Compaction);
         assert_eq!(counts.replaced_compactions, 2);
         assert_eq!(counts.remaining_compactions, 0);
         let history = &lines(&repaired)[0]["payload"]["replacement_history"];

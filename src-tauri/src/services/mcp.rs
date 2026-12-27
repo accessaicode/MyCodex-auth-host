@@ -359,7 +359,8 @@ impl McpService {
     }
 
     /// 将 MCP 服务器同步到指定应用
-    fn sync_server_to_app(server: &McpServer, app: &AppType) -> Result<(), AppError> {
+    // MyCodex: following one application's file writes the others only.
+    pub(crate) fn sync_server_to_app(server: &McpServer, app: &AppType) -> Result<(), AppError> {
         match app {
             AppType::Claude => {
                 mcp::sync_single_server_to_claude(&server.id, &server.server)?;

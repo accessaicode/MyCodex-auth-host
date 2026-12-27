@@ -14,7 +14,7 @@ import tempfile
 NAME = "mycodex-auth-host"
 MANIFEST = NAME + ".manifest.json"
 UPSTREAM = "768eec9ca94db629f086e8c01ca91e2f63bb273d"
-FIELDS = ("hostVersion", "protocolVersion", "upstreamRevision", "sourceRevision",
+FIELDS = ("vaultProtocolVersion", "supportsSyncAll", "guardedVaultWrites", "hostVersion", "protocolVersion", "upstreamRevision", "sourceRevision",
           "sourceDirty", "target", "sha256")
 
 
@@ -39,7 +39,9 @@ def native_target():
 
 
 def validate(identity):
-    require(identity.get("protocolVersion") == 3 and identity.get("hostVersion") == "0.5.0"
+    require(identity.get("vaultProtocolVersion") == 1 and identity.get("supportsSyncAll") is True
+            and identity.get("guardedVaultWrites") is True, "Guarded vault synchronization is required.")
+    require(identity.get("protocolVersion") == 3 and identity.get("hostVersion") == "0.6.2"
             and identity.get("upstreamRevision") == UPSTREAM
             and re.fullmatch(r"[0-9a-f]{40}", identity.get("sourceRevision", ""))
             and type(identity.get("sourceDirty")) is bool

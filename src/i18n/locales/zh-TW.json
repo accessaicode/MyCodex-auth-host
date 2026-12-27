@@ -130,7 +130,7 @@
     "officialModelsOutdated": "本機 Codex 版本過舊，無法取得完整的官方模型列表：請把 Codex（包括命令列）升級到最新版",
     "officialModelsReason": {
       "noLogin": "官方列表：Codex 沒有可用的 ChatGPT 登入，請在 Codex 裡用 ChatGPT 帳號登入",
-      "loginStale": "官方列表：Codex 的登入超過 8 天沒有重新整理，開啟 Codex 用一下即可自動重新整理",
+      "loginStale": "官方列表：Codex 的登入已過期，開啟 Codex 用一下即可自動重新整理",
       "loginIncomplete": "官方列表：Codex 的登入資訊不完整（缺少工作區或使用者 ID），請在 Codex 裡重新登入",
       "noVersion": "官方列表：讀不到本機 Codex 的版本，用 Codex 開始一次對話後會自動重試",
       "fetchFailed": "官方列表：連網取得失敗，會每 15 分鐘自動重試（詳情見日誌）",
@@ -1567,7 +1567,7 @@
     "cdResumeCopied": "已複製「進入目錄並繼續」指令",
     "changeTerminal": "更換偏好終端機",
     "changeTerminalAction": "更換終端機",
-    "codexResumeNote": "切換過供應商後，舊工作階段可能無法繼續：Codex 按供應商分開保存歷史。",
+    "codexResumeNote": "Codex 工作階段會用它記下的供應商繼續；那個供應商的設定被刪除後就無法繼續了。",
     "noResumeOpenclaw": "OpenClaw 工作階段由閘道管理，不能在終端機繼續",
     "noResumeHermes": "暫不支援從命令列繼續 Hermes 工作階段",
     "launchedIn": "已在 {{terminal}} 中執行繼續指令",
@@ -4030,7 +4030,29 @@
     "reachableSlow": "{{providerName}} 連通但較慢 ({{responseTimeMs}}ms)",
     "unreachable": "{{providerName}} 無法連通: {{message}}",
     "unreachableHint": "無法建立連線（DNS / 連線 / TLS / 逾時）。請檢查 base_url 與網路。",
+    "hint": {
+      "blocked": "系統拒絕了這次連線，通常是防火牆或安全軟體攔截了 CC Switch。請在防火牆裡允許 CC Switch 連網，連線區域網路位址也需要放行。",
+      "refused": "位址可以到達，但這個連接埠上沒有服務在執行。請確認服務已經啟動、連接埠填寫正確。",
+      "timeout": "連線逾時。請檢查網路和位址是否正確；也可能是防火牆或安全軟體攔截了連線但沒有回應。",
+      "dns": "網域名稱解析失敗。請檢查位址裡的網域有沒有寫錯，或者網路、DNS 是否正常。",
+      "tls": "HTTPS 連線失敗（憑證或交握出錯）。請檢查位址該用 http 還是 https，以及伺服器憑證是否有效。"
+    },
     "error": "{{providerName}} 檢查出錯：{{error}}"
+  },
+  "backgroundTask": {
+    "updateCheckFailed": {
+      "title": "檢查 CC Switch 更新失敗",
+      "description": "CC Switch 啟動時會存取 dl.ccswitch.io（備用 github.com）查詢有沒有新版本，這次沒有成功：{{detail}}。不影響其他功能；如果是網路或防火牆攔截了，可以忽略。"
+    },
+    "modelsDevSyncFailed": {
+      "title": "同步模型定價失敗",
+      "description": "CC Switch 會定期從 models.dev 取得模型價格，用來計算用量費用，這次沒有成功：{{detail}}。不影響其他功能。"
+    },
+    "networkError": "連不上伺服器",
+    "mute": "不再提示",
+    "disableModelsDevSync": "關閉自動同步",
+    "modelsDevSyncDisabled": "已關閉模型定價自動同步，可以在「使用統計 → 模型定價」裡重新開啟。",
+    "disableFailed": "關閉失敗：{{error}}"
   },
   "proxyConfig": {
     "proxyEnabled": "路由總開關",
@@ -4443,7 +4465,7 @@
       "unavailableOption": "{{model}}（已不在聚合裡）",
       "unavailable": "所選模型已不在聚合名單裡（成員被移除或模型不再發布），子代理暫時跟隨主模型；加回來後自動恢復。",
       "noModels": "聚合名單裡還沒有發布的模型，先把供應商加入聚合。",
-      "classicOff": "子代理和主代理不在同一家，Codex 新版的子 agent 工具會把任務加密，只有主代理那家解得開，子代理會收不到任務。必須打開下面的「聚合模式下子 agent 用經典工具」。",
+      "classicOff": "當子代理和主代理不在同一家時，Codex 新版的子 agent 工具會把任務加密，只有主代理那家解得開，子代理會收不到任務。必須打開下面的「聚合模式下子 agent 用經典工具」。",
       "autoReviewModel": "自動審批模型",
       "autoReviewDescription": "Codex 開了自動審批（Approve for me）時，判斷操作能不能放行所用的模型，可以選聚合裡別家的模型。修改後需要重新啟動 Codex。",
       "autoReviewDefaultOfficial": "官方 Auto Review（預設）",

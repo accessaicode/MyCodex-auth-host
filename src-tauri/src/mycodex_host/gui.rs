@@ -158,7 +158,9 @@ fn persist(host: &Host, previous: Option<&Provider>, edited: Provider) -> Result
     let applied = current == id || (previous.is_none() && current.is_empty());
     let mode_change = lifecycle::needs_mode_change(&edited)?;
     if current.is_empty() && previous.is_none() {
-        McpService::import_from_app(state, &AppType::Codex).map_err(service_error)?;
+        // The first provider keeps the MCP list config.toml has, disabled entries included.
+        // While an edit waits, the MCP rewrite below would put the old spec back: refuse.
+        super::mcp_live::adopt(state, true)?;
     }
     if applied && mode_change {
         state
@@ -205,6 +207,7 @@ pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value>
             super::gui_config::handle(host, method, params)
         }
         method if method.starts_with("gui/stack/") => super::stack::handle(host, method, params),
+        method if method.starts_with("gui/vault/") => super::vault::handle(host,method,params),
         "gui/preset/list" => gui_catalog::presets(),
         "gui/model/fetch" => gui_catalog::fetch_models(state, params),
         method if method.starts_with("gui/mcp/") => super::gui_mcp::handle(host, method, params),
@@ -306,7 +309,11 @@ pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value>
                     global_written = true;
                 }
             }
-            let applied = if recovery {
+            let applied = if previous.is_none() && params["storeNewOnly"] == true {
+                // Discovering a cloud credential must never select the first provider or replace a native login.
+                state.db.save_provider(&AppType::Codex, &edited).map_err(|_| "save_outcome_unknown")?;
+                false
+            } else if recovery {
                 lifecycle::conversion(&edited)?;
                 // No first-provider activation, MCP sync, or live update while
                 // the existing identity cannot be safely captured.
@@ -405,7 +412,14 @@ pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value>
         "gui/provider/delete" => {
             let _guard = lifecycle::mutation()?;
             auto_capture::before_write(state)?;
-            let (stored, _) = selected(host, params, true)?;
+            let (stored, edited) = selected(host, params, true)?;
+            if params["apiKeyOnly"] == true && (form::kind(&edited)? == "chatgpt"
+                || edited.resolve_usage_credentials(&AppType::Codex).1.is_empty()) {
+                return Err("unsupported_credential_type");
+            }
+            if params["apiKeyOnly"] == true && lifecycle::stack_active() && in_use(state, &stored.id)? {
+                return Err("provider_in_use");
+            }
             // Neither the provider in use nor the direct pointer restored on exit.
             if ProviderService::current(state, AppType::Codex).map_err(service_error)? == stored.id
                 || crate::mode::current::provider_for(
@@ -424,6 +438,7 @@ pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value>
         }
         "gui/provider/preflight" => {
             let _guard = lifecycle::mutation()?;
+            form::check_live_file_attributes()?;
             let recovery = auto_capture::before_write_or_credential_recovery(state)?;
             let (stored, edited) = selected(host, params, true)?;
             let route_required = lifecycle::conversion(&edited)?;
@@ -445,11 +460,13 @@ pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value>
                     return response.clone().ok_or("operation_unknown");
                 }
             }
+            form::check_live_file_attributes()?;
             let recovery = auto_capture::before_write_or_credential_recovery(state)?;
             let (stored, mut edited) = selected(host, params, true)?;
             if params["expectedFingerprint"].as_str() != Some(fingerprint(host)?.as_str()) {
                 return Err("config_conflict");
             }
+            form::prepare_account_credentials(state, &edited)?;
             if recovery {
                 if params["confirmCredentialRecovery"].as_bool() != Some(true) {
                     return Err("credential_recovery_confirmation_required");

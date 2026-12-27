@@ -104,6 +104,31 @@ fn sync_file(path: &Path, id: &str, change: AgyChange<'_>) -> Result<(), AppErro
     )
 }
 
+/// MyCodex: every server Antigravity's file names, with its unified spec and whether it
+/// is on; `None` for an entry whose transport is invalid, which is still listed.
+pub(crate) fn live_servers() -> Result<Vec<(String, Option<(Value, bool)>)>, AppError> {
+    let document = read(&crate::agy_config::customizations_dir().join("mcp_config.json"))?;
+    Ok(document["mcpServers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(id, native)| {
+            let mut spec = unified_spec(native);
+            if super::validation::validate_server_spec(&spec).is_err() {
+                return (id.clone(), None);
+            }
+            let on = native
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .map_or(true, |disabled| !disabled);
+            if let Some(object) = spec.as_object_mut() {
+                object.remove("disabled");
+            }
+            (id.clone(), Some((spec, on)))
+        })
+        .collect())
+}
+
 pub fn import(state: &AppState) -> Result<usize, AppError> {
     let document = read(&crate::agy_config::customizations_dir().join("mcp_config.json"))?;
     let (mut existing, unreadable) = state

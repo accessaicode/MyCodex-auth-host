@@ -4401,7 +4401,12 @@ impl ResponsesToAnthropicState {
             .get("encrypted_content")
             .and_then(Value::as_str)
             .is_some_and(|value| !value.is_empty());
-        if encrypted {
+        let has_replayable_envelope = encrypted
+            || final_item
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty());
+        if has_replayable_envelope {
             if let Some(envelope) = encode_openai_reasoning_item(&final_item) {
                 if self.open_indices.contains(&index) {
                     let signature_event = json!({
@@ -4417,7 +4422,7 @@ impl ResponsesToAnthropicState {
                         serde_json::to_string(&signature_event).unwrap_or_default()
                     );
                     out.push(Bytes::from(signature_sse));
-                } else {
+                } else if encrypted {
                     // Encrypted-only item: an empty thinking block
                     // carries the envelope (Claude Code's VS Code
                     // extension cannot render redacted_thinking).
@@ -4622,7 +4627,12 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
         'stream_loop: while let Some((chunk, is_eof)) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    sse.push_bytes(&bytes);
+                    if let Err(error) = sse.try_push_bytes(&bytes) {
+                        if !state.terminated {
+                            yield Ok(anthropic_error_sse(&error.to_string(), "stream_error"));
+                        }
+                        return;
+                    }
 
                     // A few compatible gateways ignore stream:true and return one
                     // JSON document. Hold it intact until EOF, including any pretty-
@@ -4635,6 +4645,10 @@ fn create_anthropic_sse_stream_from_responses_raw<E: std::error::Error + Send + 
                         Some(b'{') | Some(b'[')
                     );
                     if looks_like_json && !is_eof {
+                        if let Err(error) = sse.check_pending_document_size() {
+                            yield Ok(anthropic_error_sse(&error.to_string(), "stream_error"));
+                            return;
+                        }
                         continue;
                     }
                     if looks_like_json && is_eof {

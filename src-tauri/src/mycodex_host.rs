@@ -17,9 +17,11 @@ mod gui_catalog;
 mod gui_config;
 mod gui_mcp;
 mod gui_provider;
+mod vault;
 mod identity;
 mod ipc;
 pub(crate) mod lifecycle;
+mod mcp_live;
 mod paths;
 mod runtime_config;
 mod security;
@@ -197,6 +199,8 @@ fn handle(host: &Host, request: &Request) -> Result<Value> {
     if matches!(
         request.method.as_str(),
         "gui/provider/save"
+            | "gui/vault/import"
+            | "gui/vault/removeLocal"
             | "gui/provider/copy"
             | "gui/provider/reorder"
             | "gui/usage/save"
@@ -208,10 +212,16 @@ fn handle(host: &Host, request: &Request) -> Result<Value> {
             | "gui/mcp/import"
             | "gui/mcp/save"
             | "gui/mcp/delete"
+            | "gui/mcp/toggle"
+            | "gui/mcp/apps/set"
             | "gui/sessionHistory/set"
     ) || (request.method.starts_with("gui/stack/") && request.method != "gui/stack/get")
     {
         lifecycle::pause_if_external();
+        // Another write may project MCP: first follow what the clients' files say now.
+        if !request.method.starts_with("gui/mcp/") && request.method != "backend/shutdown" {
+            mcp_live::adopt_before_write(state);
+        }
     }
     match request.method.as_str() {
         "status" => {
@@ -226,6 +236,7 @@ fn handle(host: &Host, request: &Request) -> Result<Value> {
                 "fullConfigEditor",
                 "guiProviderManagement",
                 "guiMcpManagement",
+                "mcpApplicationManagement",
                 "globalAuthCapture",
                 "credentialReferenceRecovery",
                 "runtimeConfigPreparation",
@@ -236,6 +247,7 @@ fn handle(host: &Host, request: &Request) -> Result<Value> {
                 "inactiveSaveWhileBusy",
                 "providerOrdering",
                 "providerUsage",
+                "encryptedVaultEntries",
             ]);
             value["route"] = lifecycle::status(state)?;
             Ok(value)

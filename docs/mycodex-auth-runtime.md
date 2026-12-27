@@ -58,10 +58,8 @@ run produces test artifacts; an `auth-core-v<hostVersion>` tag run publishes a
 Release after all four platforms pass the native core/GUI process tests and
 package verification. Neither branch changes nor tag pushes start this workflow.
 
-Maintainers: version changes, dispatch commands, GitHub publication, GitCode
-mirroring, frontend package pins and recovery are documented in
-`docs/mycodex-auth-release.md` in the MyCodex-auth-host source repository.
-That guide is for maintainers and is not included in runtime archives.
+See `docs/mycodex-auth-release.md` in the MyCodex Auth Host repository for
+build instructions and release verification.
 
 The release contains four native archives, four target metadata files,
 `release-manifest.json` and `SHA256SUMS.txt`. Each archive includes this document

@@ -271,10 +271,15 @@ fn finish_locked(
 }
 
 fn indexes(home: &Path, config: &str) -> Result<Vec<PathBuf>> {
-    let mut paths = codex_state_db::codex_state_db_paths(home, config);
-    let nested = home
-        .join("sqlite")
-        .join(codex_state_db::CODEX_STATE_DB_FILENAME);
+    index_paths(home, config, codex_state_db::CODEX_STATE_DB_FILENAME)
+}
+
+pub(super) fn index_paths(home: &Path, config: &str, name: &str) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = codex_state_db::codex_state_db_paths(home, config)
+        .into_iter()
+        .map(|path| path.with_file_name(name))
+        .collect();
+    let nested = home.join("sqlite").join(name);
     if !paths.contains(&nested) {
         paths.push(nested);
     }
@@ -381,7 +386,7 @@ fn collect(dir: &Path, suffix: &str, depth: u8, files: &mut Vec<PathBuf>) -> Res
     Ok(())
 }
 
-fn ensure_safe(path: &Path) -> Result<()> {
+pub(super) fn ensure_safe(path: &Path) -> Result<()> {
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
