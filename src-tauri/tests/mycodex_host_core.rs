@@ -228,7 +228,7 @@ impl Resident {
         assert_eq!(ready["event"], "ready");
         assert_eq!(ready["protocolVersion"], protocol);
         if protocol == 3 {
-            assert_eq!(ready["hostVersion"], "0.5.0");
+            assert_eq!(ready["hostVersion"], "0.6.2");
             assert_eq!(
                 ready["sourceRevision"],
                 env!("MYCODEX_CORE_SOURCE_REVISION")
@@ -330,7 +330,8 @@ fn build_identity_is_independent_of_runtime_checkout_and_matches_resident() {
     assert!(output.status.success());
     let identity: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(identity["protocolVersion"], 3);
-    assert_eq!(identity["hostVersion"], "0.5.0");
+    assert_eq!(identity["hostVersion"], "0.6.2");
+    assert_eq!(identity["vaultProtocolVersion"], 1);
     assert_eq!(
         identity["sourceRevision"],
         env!("MYCODEX_CORE_SOURCE_REVISION")
@@ -1352,4 +1353,135 @@ impl Resident {
         assert_eq!(response["result"]["status"], "shutting_down", "{response}");
         assert!(self.0.wait().unwrap().success());
     }
+}
+
+#[test]
+fn vault_moves_only_selected_api_key_between_targets() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let a = Probe::new();
+    let b = Probe::new();
+    let host_a = Resident::start(&a);
+    let host_b = Resident::start(&b);
+    for (id, kind, base) in [
+        ("official", "official_api", "https://api.openai.com/v1"),
+        (
+            "chat",
+            "chat_completions",
+            "https://chat.example.invalid/v1",
+        ),
+        ("claude", "anthropic", "https://claude.example.invalid/v1"),
+        ("responses", "responses", "https://api.example.invalid/v1"),
+    ] {
+        a.save(form(id, kind, base, "synthetic-model"));
+        let list = a.ok("gui/vault/list", json!({}));
+        let row = list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        let context = format!("mycodex-vault-v1\n{kind}");
+        let key = URL_SAFE_NO_PAD.encode([42; 32]);
+        let params = json!({"target":list["target"],"type":"apiKey","id":id,"expectedVersion":row["version"],"entryKey":key,"context":context});
+        let encrypted = a.ok("gui/vault/export", params);
+        assert!(encrypted.get("apiKey").is_none());
+        let mut incoming = json!({"target":b.ok("gui/vault/list",json!({}))["target"],"entryKey":key,"ciphertext":encrypted["ciphertext"],"context":context});
+        let preview = b.ok("gui/vault/preflight", incoming.clone());
+        assert_eq!(list["supportsSyncAll"], true);
+        assert_eq!(preview["exists"], false);
+        incoming["backgroundSync"] = json!(true);
+        incoming["expectedVersion"] = preview["expectedVersion"].clone();
+        let current = b.ok("gui/provider/list", json!({}))["currentProviderId"].clone();
+        assert_eq!(b.ok("gui/vault/import", incoming.clone())["globalApplied"], false);
+        if id == "official" {
+            let mut active = incoming.clone();
+            active["target"] = list["target"].clone();
+            active["expectedVersion"] = row["version"].clone();
+            assert_eq!(a.call("gui/vault/import", active.clone())["error"]["message"], "runtime_busy");
+            active["allowLiveUpdate"] = json!(true);
+            assert_eq!(a.ok("gui/vault/import", active)["globalApplied"], true);
+        }
+        assert_eq!(b.ok("gui/provider/list", json!({}))["currentProviderId"], current);
+        assert_eq!(b.ok("gui/vault/preflight", incoming.clone())["matchesLocal"], true);
+        assert_eq!(
+            b.call("gui/vault/import", incoming)["error"]["message"],
+            "version_conflict"
+        );
+        let restored = b.ok("gui/provider/get", json!({"providerId":id}));
+        assert_eq!(restored["hasApiKey"], true);
+        let target = b.ok("gui/vault/list", json!({}))["target"].clone();
+        let mut removal = json!({"target":target, "providerId":id, "expectedVersion":"stale"});
+        assert_eq!(b.call("gui/vault/removeLocal", removal.clone())["error"]["message"], "version_conflict");
+        removal["expectedVersion"] = restored["version"].clone();
+        b.ok("gui/vault/removeLocal", removal);
+    }
+    host_a.shutdown(&a, json!({}));
+    host_b.shutdown(&b, json!({}));
+}
+
+#[test]
+fn vault_excludes_oauth_and_rejects_legacy_imports() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as b64, Engine};
+    let source = Probe::new();
+    let dest = Probe::new();
+    Resident::start(&source).shutdown(&source, json!({}));
+    let id = "test-vault-oauth";
+    let jwt = format!(
+        "{}.{}.{}",
+        b64.encode(br#"{"alg":"none"}"#),
+        b64.encode(br#"{"sub":"vault-test-user"}"#),
+        "signature"
+    );
+    let record = json!({"account_id":id,"chatgpt_account_id":"test-workspace","email":"qa@example.invalid","refresh_token":"synthetic-only-not-a-token","authenticated_at":1700000000,"token_updated_at_ms":1700000000000_i64,"id_token":jwt,"cached_access_token":{"token":"synthetic-local-access","expires_at_ms":4102444800000_i64,"obtained_at_ms":1700000000000_i64}});
+    fs::write(
+        source.data.join("codex_oauth_auth.json"),
+        serde_json::to_vec(&json!({"version":2,"accounts":{(id):record},"default_account_id":id}))
+            .unwrap(),
+    )
+    .unwrap();
+    let a = Resident::start(&source);
+    let b = Resident::start(&dest);
+    let list = source.ok("gui/vault/list", json!({}));
+    assert!(list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["type"] == "apiKey"));
+    let context = "mycodex-vault-v1\noauth";
+    let key = [7; 32];
+    let params = json!({"target":list["target"],"type":"oauthBackup","id":id,"context":context,"entryKey":b64.encode(key)});
+    assert_eq!(
+        source.call("gui/vault/export", params)["error"]["message"],
+        "unsupported_credential_type"
+    );
+
+    // Construct a legacy encrypted entry independently of the disabled exporter.
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let mut body = serde_json::to_vec(
+        &json!({"format":1,"type":"oauthBackup","id":id,"kind":"codex_oauth","credential":record}),
+    )
+    .unwrap();
+    let nonce = [0; 12];
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap())
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(context.as_bytes()),
+            &mut body,
+        )
+        .unwrap();
+    let mut ciphertext = nonce.to_vec();
+    ciphertext.extend(body);
+    let incoming = json!({"target":dest.ok("gui/vault/list",json!({}))["target"],"context":context,"entryKey":b64.encode(key),"ciphertext":b64.encode(ciphertext)});
+    assert_eq!(
+        dest.ok("gui/vault/describe", incoming.clone())["type"],
+        "oauthBackup"
+    );
+    for operation in ["gui/vault/preflight", "gui/vault/import"] {
+        assert_eq!(
+            dest.call(operation, incoming.clone())["error"]["message"],
+            "unsupported_credential_type"
+        );
+    }
+    a.shutdown(&source, json!({}));
+    b.shutdown(&dest, json!({}));
 }

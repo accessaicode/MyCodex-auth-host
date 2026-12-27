@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 struct Gui {
     root: tempfile::TempDir,
     child: Option<Child>,
+    offline: bool,
 }
 impl Gui {
     fn new() -> Self {
@@ -13,7 +14,11 @@ impl Gui {
         for dir in ["store", "codex", "home"] {
             std::fs::create_dir(root.path().join(dir)).unwrap();
         }
-        Self { root, child: None }
+        Self {
+            root,
+            child: None,
+            offline: false,
+        }
     }
     fn command(&self, mode: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mycodex-auth-host"));
@@ -34,6 +39,18 @@ impl Gui {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.offline {
+            for name in [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+            ] {
+                command.env(name, "http://127.0.0.1:0");
+            }
+        }
         command
     }
     fn start(&mut self) {
@@ -420,6 +437,266 @@ fn auto_capture_accounts_bind_uuid_and_never_replace_previous_identity() {
         2
     );
     assert_live_unchanged(&gui, &a_live);
+}
+
+#[test]
+fn auto_capture_preserves_native_oauth_metadata_across_account_switches() {
+    let mut gui = Gui::new();
+    let auth_path = gui.root.path().join("codex/auth.json");
+    let mut captured = Vec::new();
+    gui.start();
+    for subject in ["alice", "bob"] {
+        external_account(&gui, subject, "workspace", "model-a");
+        let mut auth: Value = serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+        auth["auth_mode"] = json!("chatgpt");
+        auth["tokens"]["oauth_provenance"] = json!({
+            "issuer": "https://auth.openai.com", "client_id": "app_EMoamEEZ73f0CkXaXp7hrann"
+        });
+        auth["tokens"]["login_owner_id"] = json!(format!("synthetic-owner-{subject}"));
+        let bytes = serde_json::to_vec(&auth).unwrap();
+        std::fs::write(&auth_path, &bytes).unwrap();
+        let list = gui.ok("gui/provider/list", json!({}));
+        assert_eq!(list["liveState"], "current", "{list}");
+        assert!(list["syncError"].is_null(), "{list}");
+        assert_eq!(std::fs::read(&auth_path).unwrap(), bytes);
+        captured.push((
+            list["currentProviderId"].as_str().unwrap().to_string(),
+            auth,
+        ));
+    }
+    assert_ne!(captured[0].0, captured[1].0);
+    let archive: Value = serde_json::from_slice(
+        &std::fs::read(gui.root.path().join("store/codex_oauth_auth.json")).unwrap(),
+    )
+    .unwrap();
+    for (_, auth) in &captured {
+        let account = archive["accounts"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|account| account["id_token"] == auth["tokens"]["id_token"])
+            .expect("captured account must be persisted");
+        for field in ["oauth_provenance", "login_owner_id"] {
+            assert_eq!(account[field], auth["tokens"][field]);
+        }
+    }
+    for (index, (id, original)) in captured.iter().enumerate() {
+        switch_gui(&gui, id, &format!("metadata-switch-{index}"));
+        let restored: Value = serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+        assert_eq!(restored["tokens"], original["tokens"]);
+    }
+    gui.stop();
+    gui.start();
+    let list = gui.ok("gui/provider/list", json!({}));
+    assert_eq!(list["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(list["currentProviderId"], captured[1].0);
+    switch_gui(&gui, &captured[1].0, "metadata-after-restart");
+    let restored: Value = serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+    assert_eq!(restored["tokens"], captured[1].1["tokens"]);
+
+    let mut inconsistent = restored;
+    inconsistent["tokens"]["account_id"] = json!("different-workspace");
+    let inconsistent_bytes = serde_json::to_vec(&inconsistent).unwrap();
+    std::fs::write(&auth_path, &inconsistent_bytes).unwrap();
+    let failed = gui.ok("gui/provider/list", json!({}));
+    assert_eq!(failed["liveState"], "unavailable");
+    assert_eq!(failed["syncError"], "incomplete_account_credentials");
+    assert_eq!(std::fs::read(&auth_path).unwrap(), inconsistent_bytes);
+}
+
+#[test]
+fn captured_accounts_switch_after_restart_using_their_valid_token_bundles() {
+    let mut gui = Gui::new();
+    gui.offline = true;
+    external_account(&gui, "alice", "workspace", "model-a");
+    gui.start();
+    let a = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_live = external_account(&gui, "bob", "workspace", "model-b");
+    let b = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    gui.stop();
+    gui.start();
+    assert_eq!(
+        gui.ok("gui/provider/list", json!({}))["currentProviderId"],
+        b
+    );
+    let provider = gui.ok("gui/provider/get", json!({"providerId":a}));
+    let plan = gui.ok(
+        "gui/provider/preflight",
+        json!({"providerId":a,"expectedVersion":provider["version"]}),
+    );
+    let result = gui.call(
+        "gui/provider/apply",
+        json!({"providerId":a,"expectedVersion":provider["version"],
+        "expectedFingerprint":plan["fingerprint"],"operationId":"restart-account-switch"}),
+    );
+    if result.get("error").is_some() {
+        assert_live_unchanged(&gui, &b_live);
+        let receipt = gui.call(
+            "gui/operation/get",
+            json!({"operationId":"restart-account-switch"}),
+        );
+        assert_eq!(receipt["error"]["message"], "operation_unknown");
+    }
+    assert_eq!(result["result"]["status"], "applied", "{result}");
+    let auth: Value =
+        serde_json::from_slice(&std::fs::read(gui.root.path().join("codex/auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(auth["tokens"]["refresh_token"], "synthetic-secret-alice");
+    switch_gui(&gui, &b, "return-to-bob-after-restart");
+}
+
+#[test]
+fn timestamp_only_capture_keeps_accounts_switchable_after_restart() {
+    let mut gui = Gui::new();
+    gui.offline = true;
+    external_account(&gui, "alice", "workspace", "model-a");
+    gui.start();
+    let a = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_path = gui.root.path().join("codex/auth.json");
+    let mut auth: Value = serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+    auth["last_refresh"] = json!("2024-01-02T00:00:00Z");
+    std::fs::write(&auth_path, serde_json::to_vec(&auth).unwrap()).unwrap();
+    assert_eq!(
+        gui.ok("gui/provider/list", json!({}))["currentProviderId"],
+        a
+    );
+    external_account(&gui, "bob", "workspace", "model-b");
+    let b = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    switch_gui(&gui, &a, "timestamp-before-restart");
+    switch_gui(&gui, &b, "timestamp-back-to-b");
+    gui.stop();
+    gui.start();
+    switch_gui(&gui, &a, "timestamp-after-restart");
+    let switched: Value = serde_json::from_slice(&std::fs::read(&auth_path).unwrap()).unwrap();
+    assert_eq!(switched["tokens"], auth["tokens"]);
+    assert_eq!(
+        gui.ok("gui/provider/list", json!({}))["currentProviderId"],
+        a
+    );
+}
+
+#[test]
+fn legacy_account_refresh_failure_is_reported_before_the_switch_starts() {
+    let mut gui = Gui::new();
+    gui.offline = true;
+    external_account(&gui, "alice", "workspace", "model-a");
+    gui.start();
+    let a = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_live = external_account(&gui, "bob", "workspace", "model-b");
+    let b = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    gui.stop();
+    let store_path = gui.root.path().join("store/codex_oauth_auth.json");
+    let mut store: Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    for account in store["accounts"].as_object_mut().unwrap().values_mut() {
+        account
+            .as_object_mut()
+            .unwrap()
+            .remove("cached_access_token");
+    }
+    std::fs::write(&store_path, serde_json::to_vec(&store).unwrap()).unwrap();
+    gui.start();
+    assert_eq!(
+        gui.ok("gui/provider/list", json!({}))["currentProviderId"],
+        b
+    );
+    let provider = gui.ok("gui/provider/get", json!({"providerId":a}));
+    let plan = gui.ok(
+        "gui/provider/preflight",
+        json!({"providerId":a,"expectedVersion":provider["version"]}),
+    );
+    let request = json!({"providerId":a,"expectedVersion":provider["version"],
+        "expectedFingerprint":plan["fingerprint"],"operationId":"legacy-offline-switch"});
+    for _ in 0..2 {
+        let failure = gui.call("gui/provider/apply", request.clone());
+        assert_eq!(
+            failure["error"]["message"], "account_prepare_network_failed",
+            "{failure}"
+        );
+        assert_live_unchanged(&gui, &b_live);
+    }
+    assert_eq!(
+        gui.ok("gui/provider/list", json!({}))["currentProviderId"],
+        b
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn readonly_live_files_refuse_switch_before_recording_an_operation() {
+    let mut gui = Gui::new();
+    gui.offline = true;
+    external_account(&gui, "alice", "workspace", "model-a");
+    gui.start();
+    let a = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut before = external_account(&gui, "bob", "workspace", "model-b");
+    let b = gui.ok("gui/provider/list", json!({}))["currentProviderId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (index, name) in ["auth.json", "config.toml"].iter().enumerate() {
+        let id = if index == 0 { &a } else { &b };
+        let provider = gui.ok("gui/provider/get", json!({"providerId":id}));
+        let plan = gui.ok(
+            "gui/provider/preflight",
+            json!({"providerId":id,"expectedVersion":provider["version"]}),
+        );
+        let request = json!({"providerId":id,"expectedVersion":provider["version"],
+            "expectedFingerprint":plan["fingerprint"],"operationId":format!("readonly-{index}")});
+        let path = gui.root.path().join("codex").join(name);
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let preflight = gui.call(
+            "gui/provider/preflight",
+            json!({"providerId":id,"expectedVersion":provider["version"]}),
+        );
+        let first = gui.call("gui/provider/apply", request.clone());
+        let retry = gui.call("gui/provider/apply", request.clone());
+        let protected = std::fs::metadata(&path).unwrap().permissions().readonly();
+        let unchanged = (
+            std::fs::read(gui.root.path().join("codex/config.toml")).unwrap(),
+            std::fs::read(gui.root.path().join("codex/auth.json")).unwrap(),
+        );
+        std::fs::set_permissions(&path, original).unwrap();
+        for response in [preflight, first, retry] {
+            assert_eq!(
+                response["error"]["message"], "live_files_readonly",
+                "{response}"
+            );
+        }
+        assert!(
+            protected,
+            "A switch must keep the caller's readonly attribute."
+        );
+        assert_eq!(unchanged, before);
+        assert_eq!(gui.ok("gui/provider/apply", request)["status"], "applied");
+        before = (
+            std::fs::read(gui.root.path().join("codex/config.toml")).unwrap(),
+            std::fs::read(gui.root.path().join("codex/auth.json")).unwrap(),
+        );
+    }
 }
 
 #[test]
@@ -834,46 +1111,35 @@ fn auto_capture_retries_partial_private_commits_without_duplicating_login_or_pro
     assert_live_unchanged(&gui, &original);
 }
 
+fn mcp_server<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is listed"))
+}
+
 #[test]
-fn gui_mcp_native_archive_survives_switches_and_requires_explicit_import_and_fresh_version() {
+fn gui_mcp_follows_the_codex_file_survives_switches_and_requires_a_fresh_version() {
     let mut gui = Gui::new();
     let path = gui.root.path().join("codex/config.toml");
     let initial = "model='test'\n[mcp_servers.remote]\nurl='https://example.invalid/mcp'\nhttp_headers={Authorization='mcp-private-marker'}\nextension={nested=[{keep=true}],empty=[]}\n[mcp_servers.local]\ncommand='never-executed'\nenv={TOKEN='mcp-private-marker'}\n";
     std::fs::write(&path, initial).unwrap();
     gui.start();
-    let empty = gui.ok("gui/mcp/list", json!({}));
+    let list = gui.ok("gui/mcp/list", json!({}));
     assert_eq!(
-        empty["servers"].as_array().unwrap().len(),
-        0,
-        "list must not import"
+        list["servers"].as_array().unwrap().len(),
+        2,
+        "list follows the file"
     );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
-    assert_eq!(
-        gui.call(
-            "gui/mcp/save",
-            json!({"serverId":"remote",
-        "config":{"url":"https://replacement.invalid/mcp"},"expectedVersion":empty["version"]})
-        )["error"]["message"],
-        "mcp_not_imported"
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
-    let imported = gui.ok(
-        "gui/mcp/import",
-        json!({"expectedVersion":empty["version"]}),
-    );
-    assert_eq!(imported["imported"], 2);
+    assert_eq!(list["externalChangesPending"], false);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         initial,
-        "import must not write live"
+        "following the file never writes it"
     );
-    let list = gui.ok("gui/mcp/list", json!({}));
-    let remote = list["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "remote")
-        .unwrap();
+    let remote = mcp_server(&list, "remote");
     assert_eq!(remote["config"]["type"], "http");
     assert_eq!(
         remote["config"]["http_headers"]["Authorization"],
@@ -881,6 +1147,8 @@ fn gui_mcp_native_archive_survives_switches_and_requires_explicit_import_and_fre
     );
     assert_eq!(remote["config"]["extension"]["nested"][0]["keep"], true);
     assert!(remote["config"].get("headers").is_none());
+    assert_eq!(remote["apps"]["codex"], true);
+    assert_eq!(remote["apps"]["claude"], false);
     gui.ok("gui/provider/save", save("mcp-a"));
     gui.ok("gui/provider/save", save("mcp-b"));
     switch_gui(&gui, "mcp-b", "mcp-switch-b");
@@ -899,13 +1167,7 @@ fn gui_mcp_native_archive_survives_switches_and_requires_explicit_import_and_fre
     );
 
     let list = gui.ok("gui/mcp/list", json!({}));
-    let mut edited = list["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "remote")
-        .unwrap()["config"]
-        .clone();
+    let mut edited = mcp_server(&list, "remote")["config"].clone();
     edited["url"] = json!("https://edited.invalid/mcp");
     gui.ok(
         "gui/mcp/save",
@@ -918,6 +1180,8 @@ fn gui_mcp_native_archive_survives_switches_and_requires_explicit_import_and_fre
         )["error"]["message"],
         "version_conflict"
     );
+
+    // An edit made outside MyCodex wins, and a switch projects it instead of the older copy.
     let list = gui.ok("gui/mcp/list", json!({}));
     std::fs::write(
         &path,
@@ -932,52 +1196,54 @@ fn gui_mcp_native_archive_survives_switches_and_requires_explicit_import_and_fre
         )["error"]["message"],
         "version_conflict"
     );
+    switch_gui(&gui, "mcp-b", "external-edit-switch");
     let list = gui.ok("gui/mcp/list", json!({}));
     assert_eq!(
-        gui.ok("gui/mcp/import", json!({"expectedVersion":list["version"]}))["imported"],
-        0
+        mcp_server(&list, "remote")["config"]["url"],
+        "https://external.invalid/mcp"
     );
+    assert!(gui.config().contains("https://external.invalid/mcp"));
+
+    // Disabled means not in the file; the row stays and survives switches.
+    gui.ok("gui/mcp/toggle",json!({"serverId":"remote","app":"codex","enabled":false,"expectedVersion":list["version"]}));
     let list = gui.ok("gui/mcp/list", json!({}));
-    let remote = list["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "remote")
-        .unwrap();
-    assert_eq!(
-        remote["config"]["url"], "https://edited.invalid/mcp",
-        "existing import must retain archive parameters"
-    );
-    gui.ok("gui/mcp/save",json!({"serverId":"remote","config":remote["config"],"enabled":false,"expectedVersion":list["version"]}));
-    let list = gui.ok("gui/mcp/list", json!({}));
-    let remote = list["servers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "remote")
-        .unwrap();
+    let remote = mcp_server(&list, "remote");
     assert_eq!(remote["enabled"], false);
-    assert_eq!(remote["config"]["enabled"], false);
+    assert_eq!(remote["apps"]["codex"], false);
     assert!(!gui.config().contains("mcp_servers.remote"));
-    switch_gui(&gui, "mcp-b", "disabled-switch");
+    switch_gui(&gui, "mcp-a", "disabled-switch");
     assert!(!gui.config().contains("mcp_servers.remote"));
+
+    // Written back outside MyCodex, even with Codex's own `enabled = false`.
     std::fs::write(
         &path,
         format!(
-            "{}\n[mcp_servers.remote]\nurl='https://external.invalid/mcp'\n",
+            "{}\n[mcp_servers.remote]\nurl='https://external.invalid/mcp'\nenabled=false\n",
             gui.config()
         ),
     )
     .unwrap();
-    let external = gui.ok("gui/mcp/list", json!({}));
-    gui.ok("gui/mcp/save",json!({"serverId":"remote","config":remote["config"],"enabled":false,"expectedVersion":external["version"]}));
-    assert!(
-        !gui.config().contains("mcp_servers.remote"),
-        "explicit disable removes an externally recreated entry too"
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(mcp_server(&list, "remote")["enabled"], false);
+    assert!(mcp_server(&list, "remote")["config"].get("enabled") == Some(&json!(false)));
+    gui.ok(
+        "gui/mcp/toggle",
+        json!({"serverId":"remote","app":"codex","enabled":true,"expectedVersion":list["version"]}),
     );
+    let live: toml::Value = toml::from_str(&gui.config()).unwrap();
+    assert!(live["mcp_servers"]["remote"].get("enabled").is_none());
     let list = gui.ok("gui/mcp/list", json!({}));
-    gui.ok("gui/mcp/save",json!({"serverId":"remote","config":remote["config"],"enabled":true,"expectedVersion":list["version"]}));
+    assert_eq!(mcp_server(&list, "remote")["enabled"], true);
+
+    // Removed from the file outside MyCodex: off, row kept.
+    let mut without_local: toml::Table = toml::from_str(&gui.config()).unwrap();
+    without_local["mcp_servers"]
+        .as_table_mut()
+        .unwrap()
+        .remove("local");
+    std::fs::write(&path, toml::to_string(&without_local).unwrap()).unwrap();
     let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(mcp_server(&list, "local")["enabled"], false);
     gui.ok(
         "gui/mcp/delete",
         json!({"serverId":"local","expectedVersion":list["version"]}),
@@ -987,15 +1253,170 @@ fn gui_mcp_native_archive_survives_switches_and_requires_explicit_import_and_fre
     assert!(live["mcp_servers"].get("local").is_none());
     assert_eq!(
         live["mcp_servers"]["remote"]["url"].as_str(),
-        Some("https://edited.invalid/mcp")
+        Some("https://external.invalid/mcp")
     );
-    assert_eq!(
-        live["mcp_servers"]["remote"]["http_headers"]["Authorization"].as_str(),
-        Some("mcp-private-marker")
-    );
-    assert!(live["mcp_servers"]["remote"].get("enabled").is_none());
     assert!(!gui.root.path().join("home/.claude.json").exists());
     assert!(!gui.root.path().join("home/.gemini").exists());
+}
+
+#[test]
+fn gui_mcp_deleting_a_server_disabled_in_the_file_removes_it_for_good() {
+    let mut gui = Gui::new();
+    let path = gui.root.path().join("codex/config.toml");
+    std::fs::write(
+        &path,
+        "model='test'\n[mcp_servers.off]\ncommand='never-executed'\nenabled=false\n",
+    )
+    .unwrap();
+    gui.start();
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(mcp_server(&list, "off")["enabled"], false);
+    gui.ok(
+        "gui/mcp/delete",
+        json!({"serverId":"off","expectedVersion":list["version"]}),
+    );
+    assert!(!gui.config().contains("mcp_servers.off"));
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert!(
+        list["servers"].as_array().unwrap().is_empty(),
+        "a deleted server is not followed back in"
+    );
+}
+
+#[test]
+fn gui_mcp_manages_another_application_only_after_it_is_allowed() {
+    let mut gui = Gui::new();
+    let claude = gui.root.path().join("home/.claude.json");
+    std::fs::write(
+        gui.root.path().join("codex/config.toml"),
+        "model='test'\n[mcp_servers.shared]\ncommand='shared-command'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &claude,
+        r#"{"keep":1,"mcpServers":{"claude-only":{"command":"npx"}}}"#,
+    )
+    .unwrap();
+    gui.start();
+    let list = gui.ok("gui/mcp/list", json!({}));
+    let claude_app = list["applications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|app| app["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude_app["detected"], true);
+    assert_eq!(claude_app["authorized"], false);
+    assert_eq!(
+        list["servers"].as_array().unwrap().len(),
+        1,
+        "Claude is not followed yet"
+    );
+    assert_eq!(
+        gui.call("gui/mcp/toggle",json!({"serverId":"shared","app":"claude","enabled":true,"expectedVersion":list["version"]}))["error"]["message"],
+        "mcp_app_not_authorized"
+    );
+    assert_eq!(
+        gui.call(
+            "gui/mcp/apps/set",
+            json!({"app":"gemini","authorized":true,"expectedVersion":list["version"]})
+        )["error"]["message"],
+        "mcp_app_not_detected"
+    );
+
+    gui.ok(
+        "gui/mcp/apps/set",
+        json!({"app":"claude","authorized":true,"expectedVersion":list["version"]}),
+    );
+    let owner = gui.root.path().join("home/MyCodex/mcp-app-owner.json");
+    if cfg!(windows) {
+        assert!(owner.exists(), "the store claims the other applications");
+    }
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(mcp_server(&list, "claude-only")["apps"]["claude"], true);
+    assert_eq!(
+        mcp_server(&list, "claude-only")["enabled"],
+        false,
+        "not for Codex"
+    );
+    gui.ok("gui/mcp/toggle",json!({"serverId":"shared","app":"claude","enabled":true,"expectedVersion":list["version"]}));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&claude).unwrap()).unwrap();
+    assert_eq!(written["keep"], 1);
+    assert_eq!(written["mcpServers"]["shared"]["command"], "shared-command");
+    assert!(
+        gui.config().contains("mcp_servers.shared"),
+        "Codex keeps its copy"
+    );
+
+    let list = gui.ok("gui/mcp/list", json!({}));
+    gui.ok("gui/mcp/toggle",json!({"serverId":"shared","app":"claude","enabled":false,"expectedVersion":list["version"]}));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(&claude).unwrap()).unwrap();
+    assert!(written["mcpServers"].get("shared").is_none());
+
+    let list = gui.ok("gui/mcp/list", json!({}));
+    let before = std::fs::read_to_string(&claude).unwrap();
+    gui.ok(
+        "gui/mcp/apps/set",
+        json!({"app":"claude","authorized":false,"expectedVersion":list["version"]}),
+    );
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(mcp_server(&list, "claude-only")["apps"]["claude"], false);
+    assert_eq!(
+        std::fs::read_to_string(&claude).unwrap(),
+        before,
+        "withdrawing leaves Claude's file as it is"
+    );
+    assert!(!owner.exists(), "the claim goes with the last application");
+}
+
+#[test]
+fn gui_mcp_an_edit_waiting_for_another_application_blocks_writes_until_it_arrives_or_is_dropped() {
+    let mut gui = Gui::new();
+    let claude = gui.root.path().join("home/.claude.json");
+    let codex = gui.root.path().join("codex/config.toml");
+    std::fs::write(
+        &codex,
+        "model='test'\n[mcp_servers.shared]\ncommand='old'\n",
+    )
+    .unwrap();
+    std::fs::write(&claude, r#"{"mcpServers":{}}"#).unwrap();
+    gui.start();
+    let list = gui.ok("gui/mcp/list", json!({}));
+    gui.ok(
+        "gui/mcp/apps/set",
+        json!({"app":"claude","authorized":true,"expectedVersion":list["version"]}),
+    );
+    let list = gui.ok("gui/mcp/list", json!({}));
+    gui.ok("gui/mcp/toggle",json!({"serverId":"shared","app":"claude","enabled":true,"expectedVersion":list["version"]}));
+
+    std::fs::write(&claude, "{ broken").unwrap();
+    std::fs::write(
+        &codex,
+        "model='test'\n[mcp_servers.shared]\ncommand='new'\n",
+    )
+    .unwrap();
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(list["externalChangesPending"], true);
+    assert_eq!(mcp_server(&list, "shared")["config"]["command"], "old");
+    assert_eq!(
+        gui.call("gui/mcp/toggle",json!({"serverId":"shared","app":"codex","enabled":false,"expectedVersion":list["version"]}))["error"]["message"],
+        "mcp_sync_pending"
+    );
+    assert_eq!(
+        gui.call("gui/provider/save", save("one"))["error"]["message"],
+        "mcp_sync_pending",
+        "the first provider would write the old spec back into config.toml"
+    );
+    assert!(gui.config().contains("'new'"), "{}", gui.config());
+
+    gui.ok(
+        "gui/mcp/apps/set",
+        json!({"app":"claude","authorized":false,"expectedVersion":list["version"]}),
+    );
+    let list = gui.ok("gui/mcp/list", json!({}));
+    assert_eq!(list["externalChangesPending"], false);
+    assert_eq!(mcp_server(&list, "shared")["config"]["command"], "new");
+    assert_eq!(std::fs::read_to_string(&claude).unwrap(), "{ broken");
 }
 
 #[test]
@@ -2320,6 +2741,119 @@ fn mixed_session(gui: &Gui, id: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn session_repair_preserves_paginated_fork_boundaries_after_a_provider_switch() {
+    let mut gui = Gui::new();
+    external_account(&gui, "alice", "team-workspace", "model-a");
+    let id = "01a1263c-44bd-7800-8000-000000000001";
+    let session = mixed_session(&gui, id);
+    let records = [
+        json!({"type":"session_meta","payload":{"id":id,"model_provider":"custom"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+        json!({"type":"response_item","payload":{"type":"reasoning","summary":[]}}),
+        json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+        json!({"type":"response_item","payload":{"type":"message","id":"09c974db","role":"assistant","content":"你好"}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+    ];
+    let mut original = String::new();
+    for (ordinal, mut record) in records.into_iter().enumerate() {
+        record["ordinal"] = json!(ordinal);
+        original.push_str(&format!("{record}\n"));
+    }
+    std::fs::write(&session, &original).unwrap();
+    let db =
+        rusqlite::Connection::open(gui.root.path().join("codex/thread_history_1.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,
+            next_rollout_ordinal INTEGER, next_rollout_byte_offset INTEGER);
+         CREATE TABLE thread_turns(thread_id TEXT, rollout_ordinal INTEGER, rollout_byte_offset INTEGER,
+            rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER);
+         INSERT INTO thread_history_projection_state VALUES ('other', 2, 50);",
+    ).unwrap();
+    let start = original.split_inclusive('\n').next().unwrap().len();
+    let middle: usize = original.split_inclusive('\n').take(4).map(str::len).sum();
+    db.execute(
+        "INSERT INTO thread_history_projection_state VALUES (?1,7,?2)",
+        rusqlite::params![id, original.len()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_turns VALUES (?1,1,?2,3,?3), (?1,4,?3,6,?4)",
+        rusqlite::params![id, start, middle, original.len()],
+    )
+    .unwrap();
+
+    gui.start();
+    gui.ok("gui/sessionHistory/set", json!({"unified":true}));
+    let resume = json!({"threadId":id.to_ascii_uppercase(),"mode":"resume"});
+    let locks = gui.root.path().join("codex/thread-writer-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let writer = std::fs::File::create(locks.join(format!("{id}.lock"))).unwrap();
+    writer.lock().unwrap();
+    assert_eq!(
+        gui.call("gui/sessionHistory/repair", resume.clone())["error"]["message"],
+        "session_changed"
+    );
+    assert_eq!(std::fs::read_to_string(&session).unwrap(), original);
+    drop(writer);
+
+    // Fail the last update after the turn offsets have been written.
+    db.execute_batch(
+        "CREATE TRIGGER fail_cursor BEFORE UPDATE ON thread_history_projection_state
+        BEGIN SELECT RAISE(ABORT, 'test'); END;",
+    )
+    .unwrap();
+    assert!(gui
+        .call("gui/sessionHistory/repair", resume.clone())
+        .get("error")
+        .is_some());
+    assert_eq!(std::fs::read_to_string(&session).unwrap(), original);
+    let saved: usize = db
+        .query_row(
+            "SELECT MAX(rollout_end_byte_offset) FROM thread_turns",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, original.len());
+    db.execute_batch("DROP TRIGGER fail_cursor").unwrap();
+
+    let result = gui.ok("gui/sessionHistory/repair", resume.clone());
+    assert_eq!(result["repaired"], true);
+    let cleaned = std::fs::read_to_string(&session).unwrap();
+    assert!(cleaned.contains("你好") && cleaned.len() < original.len());
+    let boundary: usize = cleaned.split_inclusive('\n').take(3).map(str::len).sum();
+    let cursor = |key| {
+        db.query_row(
+            "SELECT next_rollout_ordinal, next_rollout_byte_offset
+             FROM thread_history_projection_state WHERE thread_id=?1",
+            [key],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(cursor(id), (7, cleaned.len()));
+    assert_eq!(cursor("other"), (2, 50));
+    let mut turns = db
+        .prepare(
+            "SELECT rollout_byte_offset, rollout_end_byte_offset
+             FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal",
+        )
+        .unwrap();
+    let bounds: Vec<(usize, usize)> = turns
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(bounds, [(start, boundary), (boundary, cleaned.len())]);
+    assert_eq!(
+        gui.ok("gui/sessionHistory/repair", resume)["repaired"],
+        false
+    );
+    assert_eq!(cursor(id), (7, cleaned.len()));
+}
+
+#[test]
 fn session_repair_cleans_another_providers_turns_before_the_chatgpt_account_resumes_them() {
     let mut gui = Gui::new();
     external_account(&gui, "alice", "team-workspace", "model-a");
@@ -2550,6 +3084,13 @@ fn aggregation_survives_a_restart_and_deleting_a_member() {
     );
     assert_eq!(refused["error"]["message"], "provider_in_use", "{refused}");
     let member = gui.ok("gui/provider/get", json!({"providerId":"relay-b"}));
+    let target = gui.ok("gui/vault/list", json!({}))["target"].clone();
+    let refused = gui.call(
+        "gui/vault/removeLocal",
+        json!({"target":target,"providerId":"relay-b","expectedVersion":member["version"]}),
+    );
+    assert_eq!(refused["error"]["message"], "provider_in_use");
+    assert_eq!(stack_member_ids(&gui.ok("gui/stack/get", json!({}))).len(), 2);
     gui.ok(
         "gui/provider/delete",
         json!({"providerId":"relay-b","expectedVersion":member["version"]}),

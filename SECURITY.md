@@ -1,5 +1,11 @@
 # Security Policy / 安全策略
 
+## MyCodex Auth Host / MyCodex 认证后台
+
+Report vulnerabilities in the MyCodex authentication host [privately to the MyCodex maintainers](https://github.com/accessaicode/MyCodex-auth-host/security/advisories/new). The policy below covers upstream CC Switch.
+
+MyCodex 认证后台的安全问题请[私下报告给 MyCodex 维护者](https://github.com/accessaicode/MyCodex-auth-host/security/advisories/new)。以下安全策略适用于上游 CC Switch。
+
 ## Supported Versions / 支持的版本
 
 Only the latest release of CC Switch receives security updates.
@@ -98,7 +104,7 @@ Inputs that genuinely cross a trust boundary:
 - Findings against unsupported versions — see Supported Versions
   针对不受支持版本的问题——见支持的版本
 
-## Reporting a Vulnerability / 报告漏洞
+## Reporting a CC Switch Vulnerability / 报告 CC Switch 漏洞
 
 **Please do NOT report security vulnerabilities through public GitHub issues.**
 

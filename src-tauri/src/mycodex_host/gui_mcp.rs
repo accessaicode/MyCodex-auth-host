@@ -1,5 +1,6 @@
-//! Codex-only MCP editor projection; the original service owns import and persistence.
-use super::{gui_provider::hash, lifecycle, Host, Result};
+//! MyCodex MCP editor projection over the original service, which owns persistence
+//! and the clients' files. `mcp_live` keeps the store in line with those files.
+use super::{gui::WriteGate, gui_provider::hash, mcp_live, Host, Result};
 use crate::app_config::{McpApps, McpServer};
 use crate::McpService;
 use serde_json::{json, Value};
@@ -31,24 +32,6 @@ fn version(host: &Host) -> Result<String> {
 
 fn enabled(server: &McpServer) -> bool {
     server.apps.codex && server.server.get("enabled").and_then(Value::as_bool) != Some(false)
-}
-
-// A headless store belongs to one Codex target. Never let an unexpected archive
-// flag invoke the original service's writes into other applications' real homes.
-fn codex_only(host: &Host) -> Result<()> {
-    if McpService::get_all_servers(&host.state)
-        .map_err(|_| "mcp_read_failed")?
-        .values()
-        .any(|s| {
-            s.apps
-                .enabled_apps()
-                .iter()
-                .any(|app| *app != crate::AppType::Codex)
-        })
-    {
-        return Err("unsupported_target");
-    }
-    Ok(())
 }
 
 fn config(server: &McpServer) -> Result<Value> {
@@ -125,24 +108,122 @@ fn native_config(config: &Value) -> Result<Value> {
     Ok(config)
 }
 
-pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value> {
-    if method == "gui/mcp/list" {
-        let rows = McpService::get_all_servers(&host.state)
+fn apps(server: &McpServer) -> Value {
+    let mut flags = serde_json::Map::new();
+    flags.insert("codex".into(), json!(server.apps.codex));
+    for app in mcp_live::EXTRA_APPS {
+        flags.insert(app.as_str().into(), json!(server.apps.is_enabled_for(&app)));
+    }
+    Value::Object(flags)
+}
+
+fn list(host: &Host) -> Result<Value> {
+    // Follow the clients' files first; while that cannot write, say what is waiting.
+    let pending = match WriteGate::enter(&host.state) {
+        Ok(_gate) => match mcp_live::adopt(&host.state, true) {
+            Ok(_) => false,
+            Err(mcp_live::SYNC_PENDING) => true,
+            Err(error) => return Err(error),
+        },
+        Err(_) => mcp_live::adopt(&host.state, false).unwrap_or(false),
+    };
+    let rows = McpService::get_all_servers(&host.state)
+        .map_err(|_| "mcp_read_failed")?
+        .values()
+        .map(|s| {
+            Ok(json!({"id":s.id,"name":s.name,"config":config(s)?,"enabled":enabled(s),"apps":apps(s)}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let allowed = mcp_live::authorized(&host.state)?;
+    let applications = mcp_live::EXTRA_APPS
+        .iter()
+        .map(|app| {
+            json!({"id":app.as_str(),"detected":mcp_live::detected(app),
+                "authorized":allowed.contains(app)})
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"servers":rows,"version":version(host)?,"applications":applications,
+        "applicationsOwnedElsewhere":mcp_live::owned_elsewhere(),"externalChangesPending":pending}),
+    )
+}
+
+/// Allowing an application imports what its file already lists; withdrawing it
+/// only forgets the flags and leaves the application's file as it is.
+fn set_application(host: &Host, params: &Value) -> Result<Value> {
+    let app = mcp_live::parse_app(&params["app"])?;
+    if app == crate::AppType::Codex {
+        return Err("invalid_params");
+    }
+    let allow = params["authorized"].as_bool().ok_or("invalid_params")?;
+    let mut allowed = mcp_live::authorized(&host.state)?;
+    if allow {
+        if !mcp_live::detected(&app) {
+            return Err("mcp_app_not_detected");
+        }
+        mcp_live::claim()?;
+        if !allowed.contains(&app) {
+            allowed.push(app);
+        }
+        mcp_live::store_authorized(&host.state, &allowed)?;
+        // Stored already; an edit still on its way to another file is retried later.
+        match mcp_live::adopt(&host.state, true) {
+            Ok(_) | Err(mcp_live::SYNC_PENDING) => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        for server in McpService::get_all_servers(&host.state)
             .map_err(|_| "mcp_read_failed")?
             .values()
-            .map(|s| Ok(json!({"id":s.id,"name":s.name,"config":config(s)?,"enabled":enabled(s)})))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(json!({"servers":rows,"version":version(host)?}));
+            .filter(|server| server.apps.is_enabled_for(&app))
+        {
+            host.state
+                .db
+                .update_mcp_server_app_enabled(&server.id, &app, false)
+                .map_err(|_| "operation_unknown")?;
+        }
+        allowed.retain(|known| *known != app);
+        mcp_live::store_authorized(&host.state, &allowed)?;
+        if allowed.is_empty() {
+            mcp_live::release();
+        }
     }
-    if !matches!(method, "gui/mcp/save" | "gui/mcp/delete" | "gui/mcp/import") {
+    Ok(json!({"saved":true}))
+}
+
+pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value> {
+    if method == "gui/mcp/list" {
+        return list(host);
+    }
+    if !matches!(
+        method,
+        "gui/mcp/save"
+            | "gui/mcp/delete"
+            | "gui/mcp/import"
+            | "gui/mcp/toggle"
+            | "gui/mcp/apps/set"
+    ) {
         return Err("method_not_supported");
     }
-    let _guard = lifecycle::mutation()?;
-    super::auto_capture::before_write(&host.state)?;
+    // MCP rows are never the route in use, so they are stored beside routed requests too.
+    let gate = WriteGate::enter(&host.state)?;
+    if !gate.beside() {
+        super::auto_capture::before_write(&host.state)?;
+    }
+    match mcp_live::adopt(&host.state, true) {
+        Ok(_) => {}
+        // Stopping to manage an application must not wait for that application's file.
+        Err(mcp_live::SYNC_PENDING)
+            if method == "gui/mcp/apps/set" && params["authorized"].as_bool() == Some(false) => {}
+        Err(error) => return Err(error),
+    }
     if params["expectedVersion"].as_str() != Some(version(host)?.as_str()) {
         return Err("version_conflict");
     }
-    codex_only(host)?;
+    if method == "gui/mcp/apps/set" {
+        return set_application(host, params);
+    }
+    mcp_live::ensure_known_apps(&host.state)?;
     if method == "gui/mcp/import" {
         let count = McpService::import_from_app(&host.state, &crate::AppType::Codex)
             .map_err(|_| "operation_unknown")?;
@@ -153,11 +234,34 @@ pub(super) fn handle(host: &Host, method: &str, params: &Value) -> Result<Value>
         return Err("invalid_params");
     }
     let mut existing = McpService::get_all_servers(&host.state).map_err(|_| "mcp_read_failed")?;
+    if method == "gui/mcp/toggle" {
+        let app = mcp_live::parse_app(&params["app"])?;
+        let enable = params["enabled"].as_bool().ok_or("invalid_params")?;
+        if app != crate::AppType::Codex && !mcp_live::authorized(&host.state)?.contains(&app) {
+            return Err("mcp_app_not_authorized");
+        }
+        if !existing.contains_key(id) {
+            return Err("mcp_not_found");
+        }
+        if enable && app != crate::AppType::Codex {
+            mcp_live::claim()?;
+        }
+        McpService::toggle_app(&host.state, id, app, enable).map_err(|_| "operation_unknown")?;
+        return Ok(json!({"saved":true}));
+    }
     if method == "gui/mcp/delete" {
         if !existing.contains_key(id) {
             return Err("mcp_not_found");
         }
         McpService::delete_server(&host.state, id).map_err(|_| "operation_unknown")?;
+        // A disabled entry left in config.toml would be followed back in on the next list.
+        let live = live()?;
+        if ["servers", "legacy"]
+            .iter()
+            .any(|key| live[key].get(id).is_some())
+        {
+            crate::mcp::remove_server_from_codex(id).map_err(|_| "operation_unknown")?;
+        }
         return Ok(json!({"deleted":true}));
     }
     if !existing.contains_key(id) {

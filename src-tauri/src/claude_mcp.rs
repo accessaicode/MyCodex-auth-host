@@ -8,7 +8,9 @@ use crate::error::AppError;
 /// 需要在 Windows 上用 cmd /c 包装的命令
 /// 这些命令在 Windows 上实际是 .cmd 批处理文件，需要通过 cmd /c 来执行
 #[cfg(windows)]
-const WINDOWS_WRAP_COMMANDS: &[&str] = &["npx", "npm", "yarn", "pnpm", "node", "bun", "deno"];
+// MyCodex: only the .cmd shims need cmd. node, bun and deno are executables; wrapping
+// them would let cmd read `&` in their arguments as a command separator.
+const WINDOWS_WRAP_COMMANDS: &[&str] = &["npx", "npm", "yarn", "pnpm"];
 
 /// Windows 平台：将 `npx args...` 转换为 `cmd /c npx args...`
 /// 解决 Claude Code /doctor 报告的 "Windows requires 'cmd /c' wrapper to execute npx" 警告
@@ -26,6 +28,14 @@ fn wrap_command_for_windows(obj: &mut Map<String, Value>) {
 
     // 已经是 cmd 的不重复包装
     if cmd.eq_ignore_ascii_case("cmd") || cmd.eq_ignore_ascii_case("cmd.exe") {
+        return;
+    }
+
+    // An explicit executable starts without cmd.
+    if Path::new(cmd)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
         return;
     }
 
@@ -266,6 +276,19 @@ mod tests {
         {
             assert_eq!(obj["command"], "cmd");
             assert_eq!(obj["args"], json!(["/c", "npm", "run", "start"]));
+        }
+    }
+
+    #[test]
+    fn executables_are_started_without_cmd() {
+        for command in ["node", "node.exe", "bun", r"C:\tools\npx.exe"] {
+            let mut obj = json!({"command": command, "args": ["a&ver"]})
+                .as_object()
+                .unwrap()
+                .clone();
+            wrap_command_for_windows(&mut obj);
+            assert_eq!(obj["command"], command);
+            assert_eq!(obj["args"], json!(["a&ver"]));
         }
     }
 

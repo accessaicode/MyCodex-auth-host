@@ -26,6 +26,7 @@ pub(crate) mod validation;
 
 // 重新导出公共 API
 pub use claude::{import_from_claude, remove_server_from_claude, sync_single_server_to_claude};
+pub(crate) use codex::NON_CODEX_SERVER_FIELDS;
 pub use codex::{import_from_codex, remove_server_from_codex, sync_single_server_to_codex};
 pub use gemini::{import_from_gemini, remove_server_from_gemini, sync_single_server_to_gemini};
 pub use grokbuild::{

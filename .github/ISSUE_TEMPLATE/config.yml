@@ -1,6 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: "Security Vulnerabilities / 安全漏洞"
+  - name: "MyCodex Auth Host / 认证后台安全问题"
+    url: "https://github.com/accessaicode/MyCodex-auth-host/security/advisories/new"
+    about: |
+      Report MyCodex Auth Host vulnerabilities privately.
+      私下向 MyCodex 维护者报告认证后台漏洞。
+  - name: "CC Switch Security / 上游 CC Switch 安全问题"
     url: "https://github.com/farion1231/cc-switch/security/advisories/new"
     about: |
       Report security vulnerabilities through GitHub Security Advisories.

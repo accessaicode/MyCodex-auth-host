@@ -1448,9 +1448,20 @@ pub fn stack_views(state: &AppState, app: &AppType) -> Result<StackView, String>
         _ => (None, Vec::new()),
     };
     // 名单里每一家都列上（含路由那家）：切换到聚合的确认框里还能换默认那家，由前端按默认
-    // 那家去掉它的模型（默认那家不发布 `ccs-*` 模型，选了也写不进去）。
+    // 那家去掉它的 `ccs-*` 模型；官方默认供应商的原生模型保留。
     let subagent_models = match app {
-        AppType::Codex => codex_direct::stack_subagent_choices(&members),
+        AppType::Codex => {
+            let mut choices = codex_direct::stack_subagent_choices(&members);
+            if stack.enabled {
+                if let Some(route) = route {
+                    if let Some(provider) = state.db.get_provider_by_id(route, app).map_err(err)? {
+                        choices
+                            .extend(codex_direct::published_official_subagent_choices(&provider));
+                    }
+                }
+            }
+            choices
+        }
         _ => Vec::new(),
     };
     Ok(StackView {
@@ -1648,16 +1659,30 @@ async fn refresh_codex_official_models(state: &AppState) {
     .await;
 }
 
-/// 缓存里的官方列表比客户端文件新：按当前路由重写（契约没变就什么都不做）。失败时标记
-/// 放回去，下一个检查点再试。
+/// 缓存里的官方列表比客户端文件新：代理模式按当前路由重写（契约没变就什么都不做），直连
+/// 只重写模型目录。失败时标记放回去，下一个检查点再试。
 pub async fn resync_codex_if_behind(state: &AppState) {
     if !codex_official_models::take_client_behind() {
         return;
     }
-    if let Err(error) = resync_route(state, &AppType::Codex).await {
+    if let Err(error) = resync_codex_models(state).await {
         codex_official_models::mark_client_behind();
         log::warn!("Codex 官方模型列表更新后重写客户端文件失败，下次检查再试: {error}");
     }
+}
+
+async fn resync_codex_models(state: &AppState) -> Result<(), String> {
+    let app = AppType::Codex;
+    let _guard = lock_settled(state, &app).await.map_err(err)?;
+    if current::is_proxy(&app) {
+        return resync_route_locked(state, &app).await;
+    }
+    let Some(provider) = direct_provider(state, &app)? else {
+        return Ok(());
+    };
+    codex_direct::refresh_catalog(&state.db, &provider)
+        .map(|_| ())
+        .map_err(err)
 }
 
 /// 现在（代理模式、接着、官方做路由、发布了 Stack 模型时）Codex 会用的登录。

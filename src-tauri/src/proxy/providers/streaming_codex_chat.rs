@@ -2,14 +2,18 @@
 
 use super::codex_responses_sse as sse;
 use super::{
-    codex_chat_common::{extract_reasoning_field_text, tool_call_extra_content},
+    codex_chat_common::{
+        chat_content_segments, extract_reasoning_field_text, tool_call_extra_content,
+        ChatContentSegment,
+    },
     codex_compaction,
     inline_think::InlineThinkSplitter,
     transform_codex_chat::{
-        chat_error_to_response_error, chat_usage_to_responses_usage,
-        custom_tool_input_from_chat_arguments, response_id_from_chat_id, response_message_item_id,
-        response_status_from_finish_reason, response_tool_call_item_from_chat_name,
-        response_tool_call_item_id_from_chat_name, CodexToolContext,
+        chat_error_to_response_error, chat_reasoning_item_id, chat_response_status,
+        chat_usage_to_responses_usage, custom_tool_input_from_chat_arguments,
+        is_actionable_response_item, response_id_from_chat_id, response_message_item_id,
+        response_tool_call_item_from_chat_name, response_tool_call_item_id_from_chat_name,
+        CodexToolContext,
     },
 };
 use crate::proxy::json_canonical::canonicalize_tool_arguments_str;
@@ -17,7 +21,7 @@ use crate::proxy::sse::{strip_sse_field, SseBuffer};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default)]
 struct TextItemState {
@@ -26,6 +30,8 @@ struct TextItemState {
     text: String,
     added: bool,
     done: bool,
+    /// Chat `tool_calls` indexes that first appeared while this text item was open.
+    tools_started_after_text: BTreeSet<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -138,14 +144,33 @@ impl ChatToResponsesState {
                 self.append_reasoning_to_active_tools(&reasoning);
             }
 
-            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                if !content.is_empty() {
-                    events.extend(self.push_content_delta(content));
+            // content 可能是分段数组（Mistral 的 thinking / text 段，#9902），按顺序处理。
+            for segment in delta
+                .get("content")
+                .map(chat_content_segments)
+                .unwrap_or_default()
+            {
+                match segment {
+                    ChatContentSegment::Thinking(thinking) => {
+                        events.extend(self.push_reasoning_delta(&thinking));
+                        self.append_reasoning_to_active_tools(&thinking);
+                    }
+                    ChatContentSegment::Text(content) => {
+                        events.extend(self.push_content_delta(&content));
+                    }
                 }
             }
 
             if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 events.extend(self.flush_inline_think_at_boundary());
+                if !tool_calls.is_empty() && self.text.added && !self.text.done {
+                    for tool_call in tool_calls {
+                        let chat_index = self.resolve_tool_key(tool_call);
+                        if !self.tools.contains_key(&chat_index) {
+                            self.text.tools_started_after_text.insert(chat_index);
+                        }
+                    }
+                }
                 let reasoning_for_tool_call = self.current_reasoning_text();
                 events.extend(self.finalize_reasoning());
                 for tool_call in tool_calls {
@@ -209,7 +234,7 @@ impl ChatToResponsesState {
 
         if !self.reasoning.added {
             let output_index = self.next_output_index();
-            let item_id = format!("rs_{}", self.response_id);
+            let item_id = chat_reasoning_item_id(&self.response_id, output_index);
             self.reasoning.output_index = Some(output_index);
             self.reasoning.item_id = item_id.clone();
             self.reasoning.added = true;
@@ -265,6 +290,13 @@ impl ChatToResponsesState {
     /// 所以这里只在**能确证是新调用**时才分配新 key：delta 带非空 `id`，且该 id 与
     /// 所有已知调用都不同。其余情况一律归入最后一个已知 key（空 map 时为 0），保持
     /// 既有行为——宁可两个并行调用坍缩成一个，也不能把一个调用的续帧炸成多个 item。
+    fn resolve_tool_key(&self, tool_call: &Value) -> usize {
+        match tool_call.get("index").and_then(Value::as_u64) {
+            Some(index) => index as usize,
+            None => self.resolve_tool_key_without_index(tool_call),
+        }
+    }
+
     fn resolve_tool_key_without_index(&self, tool_call: &Value) -> usize {
         let last_key = self.tools.keys().next_back().copied();
 
@@ -291,10 +323,7 @@ impl ChatToResponsesState {
     }
 
     fn push_tool_call_delta(&mut self, tool_call: &Value, reasoning: Option<&str>) -> Vec<Bytes> {
-        let chat_index = match tool_call.get("index").and_then(|v| v.as_u64()) {
-            Some(index) => index as usize,
-            None => self.resolve_tool_key_without_index(tool_call),
-        };
+        let chat_index = self.resolve_tool_key(tool_call);
         let id_delta = tool_call
             .get("id")
             .and_then(|v| v.as_str())
@@ -435,16 +464,20 @@ impl ChatToResponsesState {
 
     fn has_substantive_output(&self) -> bool {
         !self.text.text.trim().is_empty()
-            || !self.reasoning.text.trim().is_empty()
             || self.inline_think.has_pending_content()
-            || !self.output_items.is_empty()
-            || self.tools.values().any(|state| {
-                state.added
-                    || !state.call_id.trim().is_empty()
-                    || !state.name.trim().is_empty()
-                    || !state.arguments.trim().is_empty()
-                    || !state.reasoning_content.trim().is_empty()
-            })
+            || self.has_actionable_output()
+            || self
+                .tools
+                .values()
+                .any(|state| !state.name.trim().is_empty())
+    }
+
+    /// Whether finalized output contains at least one user-visible assistant
+    /// message or usable tool call (as opposed to reasoning-only output).
+    fn has_actionable_output(&self) -> bool {
+        self.output_items
+            .iter()
+            .any(|(_, item)| is_actionable_response_item(item))
     }
 
     /// 本回合最终产出里是否至少有一个可被 Codex 识别的工具调用 item。
@@ -472,7 +505,7 @@ impl ChatToResponsesState {
             return self.finish_compaction(events);
         }
 
-        let status = response_status_from_finish_reason(self.finish_reason.as_deref());
+        let (status, incomplete_reason) = chat_response_status(self.finish_reason.as_deref());
 
         // 丢弃过工具调用、且最终一个工具调用都没剩下时，Codex 会收到一个
         // "status=completed 但 output 里没有任何工具调用" 的回合，agent loop 必然
@@ -494,9 +527,27 @@ impl ChatToResponsesState {
             return events;
         }
 
-        let mut response = self.base_response(status, self.completed_output_items());
-        if status == "incomplete" {
-            response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        let has_actionable_output = self.has_actionable_output();
+        let output = self.completed_output_items();
+        if status == "completed" && self.reasoning.added && !has_actionable_output {
+            events.push(
+                self.failed_event(
+                    "Upstream returned reasoning without any assistant message or tool call"
+                        .to_string(),
+                    Some("upstream_reasoning_only_turn".to_string()),
+                ),
+            );
+            return events;
+        }
+
+        let mut response = self.base_response(status, output);
+        if let Some(reason) = incomplete_reason {
+            response["incomplete_details"] = json!({ "reason": reason });
+            if reason == "content_filter" || !has_actionable_output {
+                events.push(sse::response_incomplete(&response));
+                self.completed = true;
+                return events;
+            }
         }
 
         events.push(sse::response_completed(&response));
@@ -549,6 +600,21 @@ impl ChatToResponsesState {
         events
     }
 
+    fn text_item_phase(&self) -> Option<&'static str> {
+        let named_tool_after_text = self.text.tools_started_after_text.iter().any(|index| {
+            self.tools
+                .get(index)
+                .is_some_and(|tool| !tool.name.trim().is_empty())
+        });
+        if named_tool_after_text {
+            Some("commentary")
+        } else if self.finish_reason.as_deref() == Some("stop") {
+            Some("final_answer")
+        } else {
+            None
+        }
+    }
+
     fn finalize_text(&mut self) -> Vec<Bytes> {
         if !self.text.added || self.text.done {
             return Vec::new();
@@ -557,7 +623,8 @@ impl ChatToResponsesState {
         let output_index = self.text.output_index.unwrap_or(0);
         let item_id = self.text.item_id.clone();
         let text = self.text.text.clone();
-        let (events, item) = sse::message_close(output_index, &item_id, &text);
+        let (events, item) =
+            sse::message_close_with_phase(output_index, &item_id, &text, self.text_item_phase());
         self.output_items.push((output_index, item));
         self.text.done = true;
         events
@@ -767,7 +834,10 @@ pub fn create_responses_sse_stream_from_chat_with_context<E: std::error::Error +
         while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
-                    sse.push_bytes(&bytes);
+                    if let Err(error) = sse.try_push_bytes(&bytes) {
+                        yield Ok(state.failed_event(error.to_string(), Some("stream_error".to_string())));
+                        return;
+                    }
 
                     while let Some(block) = sse.next_block() {
                         if block.trim().is_empty() {
@@ -926,6 +996,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn converts_mistral_chunked_content_to_reasoning_and_text() {
+        // #9902：Mistral 开思考后 delta.content 在分段数组和字符串之间切换，
+        // 修复前只按字符串读，数组段全部丢失，流式回复为空。
+        let output = collect(vec![
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"We \"}]}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"add\"}],\"closed\":true},{\"type\":\"text\",\"text\":\"39\"}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"created\":1,\"model\":\"mistral-large-4\",\"choices\":[{\"delta\":{\"content\":\"1\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let items = completed["response"]["output"].as_array().unwrap();
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "reasoning");
+        assert_eq!(items[0]["summary"][0]["text"], "We add");
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[1]["content"][0]["text"], "391");
+    }
+
+    #[tokio::test]
     async fn converts_reasoning_content_chat_sse_to_responses_reasoning_events() {
         let output = collect(vec![
             "data: {\"id\":\"chatcmpl_reason\",\"created\":123,\"model\":\"deepseek-reasoner\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Need context. \"}}]}\n\n",
@@ -946,6 +1042,40 @@ mod tests {
         let reasoning_pos = output.find("\"type\":\"reasoning\"").unwrap();
         let message_pos = output.find("\"type\":\"message\"").unwrap();
         assert!(reasoning_pos < message_pos);
+    }
+
+    #[tokio::test]
+    async fn reasoning_item_id_is_never_a_bare_hex_official_lookup_shape() {
+        // #9054：有的上游回复 id 是 32 位十六进制，旧格式 `rs_resp_<32hex>` 在直连切回
+        // 官方时会被按 id 回查 404。带序号后不再被回查；added、done、completed 三处要一致，
+        // Codex 靠它把思考摘要对到进行中的条目上。
+        let output = collect(vec![
+            "data: {\"id\":\"dba7d7f2a5431337cbcef8bcb6e27b76\",\"created\":1,\"model\":\"glm-5\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Think.\"}}]}\n\n",
+            "data: {\"id\":\"dba7d7f2a5431337cbcef8bcb6e27b76\",\"created\":1,\"model\":\"glm-5\",\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let reasoning_item_id = |event_type: &str| {
+            events
+                .iter()
+                .find(|event| event["type"] == event_type && event["item"]["type"] == "reasoning")
+                .map(|event| event["item"]["id"].clone())
+                .unwrap()
+        };
+        let expected = "rs_resp_dba7d7f2a5431337cbcef8bcb6e27b76_0";
+        assert_eq!(reasoning_item_id("response.output_item.added"), expected);
+        assert_eq!(reasoning_item_id("response.output_item.done"), expected);
+        let summary_done = events
+            .iter()
+            .find(|event| event["type"] == "response.reasoning_summary_text.done")
+            .unwrap();
+        assert_eq!(summary_done["item_id"], expected);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(completed["response"]["output"][0]["id"], expected);
     }
 
     #[tokio::test]
@@ -1078,6 +1208,123 @@ mod tests {
         );
     }
 
+    fn message_done_item(events: &[Value]) -> &Value {
+        events
+            .iter()
+            .find(|event| {
+                event["type"] == "response.output_item.done" && event["item"]["type"] == "message"
+            })
+            .expect("message done event")
+    }
+
+    fn completed_output(events: &[Value]) -> &[Value] {
+        events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .and_then(|event| event["response"]["output"].as_array())
+            .map(Vec::as_slice)
+            .expect("completed output")
+    }
+
+    #[tokio::test]
+    async fn progress_text_then_named_tool_uses_commentary_phase() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_progress_then_tool\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"Listing files in src next.\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_progress_then_tool\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ls_1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\"src\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let added = events
+            .iter()
+            .find(|event| {
+                event["type"] == "response.output_item.added" && event["item"]["type"] == "message"
+            })
+            .expect("message added event");
+        assert_eq!(added["item"].get("phase"), None);
+
+        assert_eq!(message_done_item(&events)["item"]["phase"], "commentary");
+        let items = completed_output(&events);
+        assert_eq!(items[0]["content"][0]["text"], "Listing files in src next.");
+        assert_eq!(items[0]["phase"], "commentary");
+        assert_eq!(items[1]["name"], "list_dir");
+        assert_eq!(items[1].get("phase"), None);
+    }
+
+    #[tokio::test]
+    async fn stop_reason_plain_text_uses_final_answer_phase() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_plain_stop\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"Ready to continue.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        assert_eq!(message_done_item(&events)["item"]["phase"], "final_answer");
+        assert_eq!(completed_output(&events)[0]["phase"], "final_answer");
+    }
+
+    #[tokio::test]
+    async fn tool_opened_before_text_does_not_switch_to_commentary() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_tool_then_text\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_sh_9\",\"type\":\"function\",\"function\":{\"name\":\"exec_command\",\"arguments\":\"{\"}}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_tool_then_text\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"Command finished.\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_tool_then_text\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let items = completed_output(&events);
+        let message = items
+            .iter()
+            .find(|item| item["type"] == "message")
+            .expect("assistant message");
+        assert_eq!(message["content"][0]["text"], "Command finished.");
+        assert_eq!(message["phase"], "final_answer");
+    }
+
+    #[tokio::test]
+    async fn omitted_index_after_open_text_still_marks_commentary() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_omit_index\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"exec_command\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_omit_index\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"Listing files next.\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_omit_index\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\"src\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let items = completed_output(&events);
+        let message = items
+            .iter()
+            .find(|item| item["type"] == "message")
+            .expect("assistant message");
+        assert_eq!(message["content"][0]["text"], "Listing files next.");
+        assert_eq!(message["phase"], "commentary");
+        let calls: Vec<&Value> = items
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["call_id"], "call_a");
+        assert_eq!(calls[1]["call_id"], "call_b");
+    }
+
+    #[tokio::test]
+    async fn truncated_stream_does_not_set_a_message_phase() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_truncated\",\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"Working on the patch\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        assert_eq!(message_done_item(&events)["item"].get("phase"), None);
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .expect("completed event");
+        assert_eq!(completed["response"]["status"], "incomplete");
+        assert_eq!(completed["response"]["output"][0].get("phase"), None);
+    }
+
     #[tokio::test]
     async fn preserves_tool_identity_across_empty_continuation_deltas() {
         let output = collect(vec![
@@ -1201,6 +1448,90 @@ mod tests {
         assert!(!output.contains("event: response.failed"));
     }
 
+    #[tokio::test]
+    async fn reasoning_only_length_truncated_turn_emits_response_incomplete() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_think_cap\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{\"reasoning_content\":\"looping thought\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_think_cap\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":65536,\"total_tokens\":65636,\"completion_tokens_details\":{\"reasoning_tokens\":65533}}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+        let events = parse_sse_events(&output);
+        let last = events.last().unwrap();
+
+        assert!(output.contains("event: response.incomplete"));
+        assert!(!output.contains("event: response.completed"));
+        assert!(!output.contains("event: response.failed"));
+        assert_eq!(last["type"], "response.incomplete");
+        assert_eq!(last["response"]["status"], "incomplete");
+        assert_eq!(
+            last["response"]["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(last["response"]["usage"]["output_tokens"], 65536);
+    }
+
+    #[tokio::test]
+    async fn truncated_and_filtered_turns_preserve_reason_and_text() {
+        for (finish_reason, text, terminal_type, reason) in [
+            ("length", "\n", "response.incomplete", "max_output_tokens"),
+            (
+                "length",
+                " partial ",
+                "response.completed",
+                "max_output_tokens",
+            ),
+            (
+                "content_filter",
+                "",
+                "response.incomplete",
+                "content_filter",
+            ),
+            (
+                "content_filter",
+                " partial ",
+                "response.incomplete",
+                "content_filter",
+            ),
+        ] {
+            let chunk = json!({"choices":[{"delta":{"reasoning_content":"thinking","content":text},
+                "finish_reason":finish_reason}]});
+            let frame = format!("data: {chunk}\n\n");
+            let output = collect(vec![&frame, "data: [DONE]\n\n"]).await;
+            let events = parse_sse_events(&output);
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], terminal_type);
+            assert_eq!(last["response"]["incomplete_details"]["reason"], reason);
+            if !text.is_empty() {
+                assert_eq!(last["response"]["output"][1]["content"][0]["text"], text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_completed_turn_emits_failed_instead_of_silent_complete() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_think_stop\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{\"reasoning_content\":\"only thinking\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        .await;
+
+        assert!(output.contains("event: response.failed"));
+        assert!(output.contains("upstream_reasoning_only_turn"));
+        assert!(!output.contains("event: response.completed"));
+    }
+
+    #[tokio::test]
+    async fn stream_end_with_reasoning_only_without_finish_reason_emits_failed() {
+        let output = collect(vec![
+            "data: {\"id\":\"chatcmpl_think_eof\",\"model\":\"gemini-4-argon\",\"choices\":[{\"delta\":{\"reasoning_content\":\"partial thought\"}}]}\n\n",
+        ])
+        .await;
+
+        assert!(output.contains("event: response.failed"));
+        assert!(output.contains("stream_truncated"));
+        assert!(!output.contains("event: response.completed"));
+    }
     /// 纯空白函数名对应不到任何已发布工具，必须与空名同等对待，
     /// 否则它会伪装成"本回合还有工具调用"而绕过判据。
     #[tokio::test]

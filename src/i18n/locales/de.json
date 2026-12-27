@@ -130,7 +130,7 @@
     "officialModelsOutdated": "Codex auf diesem Computer ist zu alt, um die vollständige offizielle Modellliste abzurufen: Aktualisieren Sie Codex (einschließlich der CLI) auf die neueste Version",
     "officialModelsReason": {
       "noLogin": "Offizielle Liste: Codex hat keine nutzbare ChatGPT-Anmeldung. Melden Sie sich in Codex mit einem ChatGPT-Konto an",
-      "loginStale": "Offizielle Liste: Die Codex-Anmeldung wurde seit über 8 Tagen nicht erneuert. Verwenden Sie Codex einmal, dann wird sie automatisch erneuert",
+      "loginStale": "Offizielle Liste: Die Codex-Anmeldung ist abgelaufen. Verwenden Sie Codex einmal, dann wird sie automatisch erneuert",
       "loginIncomplete": "Offizielle Liste: Die Codex-Anmeldung ist unvollständig (Workspace- oder Benutzer-ID fehlt). Melden Sie sich erneut in Codex an",
       "noVersion": "Offizielle Liste: Die Codex-Version auf diesem Computer kann nicht gelesen werden. Es wird erneut versucht, sobald Sie in Codex eine Unterhaltung beginnen",
       "fetchFailed": "Offizielle Liste: Der Abruf ist fehlgeschlagen; alle 15 Minuten wird es erneut versucht (Details im Log)",
@@ -1567,7 +1567,7 @@
     "cdResumeCopied": "Befehl „cd und fortsetzen“ kopiert",
     "changeTerminal": "Bevorzugtes Terminal ändern",
     "changeTerminalAction": "Terminal ändern",
-    "codexResumeNote": "Ältere Sitzungen lassen sich nach einem Anbieterwechsel möglicherweise nicht fortsetzen: Codex führt den Verlauf pro Anbieter getrennt.",
+    "codexResumeNote": "Codex setzt eine Sitzung mit dem darin vermerkten Anbieter fort; wird dessen Konfiguration entfernt, lässt sich die Sitzung nicht mehr fortsetzen.",
     "noResumeOpenclaw": "OpenClaw-Sitzungen werden von dessen Gateway verwaltet und können nicht in einem Terminal fortgesetzt werden",
     "noResumeHermes": "Das Fortsetzen von Hermes-Sitzungen über die Befehlszeile wird noch nicht unterstützt",
     "launchedIn": "Befehl zum Fortsetzen in {{terminal}} ausgeführt",
@@ -4030,7 +4030,29 @@
     "reachableSlow": "{{providerName}} ist erreichbar, aber langsam ({{responseTimeMs}} ms)",
     "unreachable": "{{providerName}} ist nicht erreichbar: {{message}}",
     "unreachableHint": "Es konnte keine Verbindung hergestellt werden (DNS / Verbindung / TLS / Zeitüberschreitung). Prüfen Sie die base_url und Ihr Netzwerk.",
+    "hint": {
+      "blocked": "Das System hat die Verbindung abgelehnt. Meist blockiert eine Firewall oder Sicherheitssoftware CC Switch. Erlaube CC Switch in der Firewall den Netzwerkzugriff; auch Adressen im lokalen Netz brauchen das.",
+      "refused": "Die Adresse ist erreichbar, aber auf diesem Port läuft kein Dienst. Prüfe, ob der Dienst gestartet ist und der Port stimmt.",
+      "timeout": "Zeitüberschreitung beim Verbinden. Prüfe Netzwerk und Adresse; möglicherweise verwirft auch eine Firewall oder Sicherheitssoftware die Verbindung stillschweigend.",
+      "dns": "Der Domainname konnte nicht aufgelöst werden. Prüfe die Domain in der Adresse auf Tippfehler sowie Netzwerk und DNS.",
+      "tls": "Die HTTPS-Verbindung ist fehlgeschlagen (Zertifikat- oder Handshake-Fehler). Prüfe, ob die Adresse http oder https verwenden muss und ob das Serverzertifikat gültig ist."
+    },
     "error": "Fehler bei der Prüfung von {{providerName}}: {{error}}"
+  },
+  "backgroundTask": {
+    "updateCheckFailed": {
+      "title": "Suche nach CC Switch-Updates fehlgeschlagen",
+      "description": "Beim Start fragt CC Switch dl.ccswitch.io (ersatzweise github.com) nach einer neuen Version, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter; blockiert dein Netzwerk oder deine Firewall die Anfrage, kannst du das ignorieren."
+    },
+    "modelsDevSyncFailed": {
+      "title": "Modellpreise konnten nicht synchronisiert werden",
+      "description": "CC Switch lädt regelmäßig Modellpreise von models.dev, um Nutzungskosten zu berechnen, diesmal ohne Erfolg: {{detail}}. Alles andere funktioniert weiter."
+    },
+    "networkError": "Server nicht erreichbar",
+    "mute": "Nicht mehr anzeigen",
+    "disableModelsDevSync": "Automatische Synchronisierung ausschalten",
+    "modelsDevSyncDisabled": "Die automatische Synchronisierung der Modellpreise ist aus. Unter Nutzungsstatistik → Modellpreise kannst du sie wieder einschalten.",
+    "disableFailed": "Ausschalten fehlgeschlagen: {{error}}"
   },
   "proxyConfig": {
     "proxyEnabled": "Routing-Hauptschalter",

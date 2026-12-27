@@ -37,15 +37,17 @@ pub const MODEL_CATALOG_JSON: &str = "model_catalog_json";
 const BUILT_IN_IDS: &[&str] = &[
     "amazon-bedrock",
     "amazon-bedrock-runtime",
+    "gcp",
     "openai",
     "ollama",
     "lmstudio",
 ];
-/// 这几个 id 的表会让 Codex 0.148 起整份拒绝加载（bedrock 两个允许覆盖）。
+/// 这几个 id 的表会让 Codex 0.148 起整份拒绝加载（bedrock 两个和 gcp 允许覆盖）。
 const RESERVED_TABLE_IDS: &[&str] = &["openai", "ollama", "lmstudio"];
 /// 不写 `model_provider` 时 Codex 用的内置 provider。
 const DEFAULT_PROVIDER_ID: &str = "openai";
-const BEDROCK_IDS: &[&str] = &["amazon-bedrock", "amazon-bedrock-runtime"];
+/// 允许带覆盖表的内置 provider（上游 `validate_reserved_model_provider_ids` 放行的那几个）。
+const OVERRIDABLE_BUILT_IN_IDS: &[&str] = &["amazon-bedrock", "amazon-bedrock-runtime", "gcp"];
 /// 旧版把顶层 `openai_base_url` 归一成的表 id（`cc-switch`、`cc-switch-2`…）。
 const LEGACY_REROUTE_ID: &str = "cc-switch";
 
@@ -94,7 +96,7 @@ pub enum Route {
     /// 第三方：写成 `[model_providers.custom]`。`table` 已带上 Key，`requires_openai_auth`
     /// 在写入时按 [`requires_openai_auth`] 现算。
     Custom { table: Table, auth: RouteAuth },
-    /// 选中 Codex 内置的其他 provider（ollama、lmstudio、bedrock），bedrock 可以带覆盖表。
+    /// 选中 Codex 内置的其他 provider（ollama、lmstudio、bedrock、gcp），bedrock 和 gcp 可以带覆盖表。
     BuiltIn { id: String, table: Option<Table> },
     /// 第三方行里没有任何路由（只有 model、MCP 之类）：不写选路。
     Default,
@@ -425,7 +427,7 @@ fn built_in_route(
             None => Err(keyless_fallback_error()),
         };
     }
-    let table = BEDROCK_IDS
+    let table = OVERRIDABLE_BUILT_IN_IDS
         .contains(&id)
         .then(|| providers.and_then(|p| p.get(id)).and_then(to_table))
         .flatten();
@@ -1087,6 +1089,39 @@ mod tests {
     }
 
     #[test]
+    fn gcp_is_a_built_in_provider_that_may_carry_an_override_table() {
+        // Codex 0.177 起 gcp 是内置 provider：不带表也能选，带的表是覆盖表（和 bedrock
+        // 一样放行），不能当成用户自己起的 id，否则不带表时报「缺表」、带表时塞进 Key。
+        let bare = row(
+            json!({}),
+            "model_provider = \"gcp\"\nmodel = \"gemini-4\"\n",
+        );
+        match project(&bare).unwrap().route {
+            Route::BuiltIn { id, table } => {
+                assert_eq!(id, "gcp");
+                assert!(table.is_none());
+            }
+            other => panic!("expected built-in route, got {other:?}"),
+        }
+
+        let overridden = row(
+            json!({}),
+            "model_provider = \"gcp\"\n\n[model_providers.gcp]\nbase_url = \"https://vertex.example.com/v1\"\n",
+        );
+        match project(&overridden).unwrap().route {
+            Route::BuiltIn { id, table } => {
+                assert_eq!(id, "gcp");
+                assert_eq!(
+                    table
+                        .and_then(|t| t.get("base_url").and_then(|v| v.as_str().map(String::from))),
+                    Some("https://vertex.example.com/v1".to_string())
+                );
+            }
+            other => panic!("expected built-in route, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn disable_response_storage_from_old_rows_is_not_projected_and_is_cleared_from_live() {
         // Codex 0.167 删了这个键，旧预设写进行里的那一行不再投影；它仍是关键字段，写入时
         // live 里旧版留下的同名行会被清掉。
@@ -1197,6 +1232,60 @@ mod tests {
             .apply_to(Path::new("config.toml"), &mut doc)
             .expect("apply");
         doc
+    }
+
+    #[test]
+    fn route_patch_preserves_codex_owned_and_user_mcp_servers() {
+        let live = r#"
+model = "gpt-5"
+
+[mcp_servers.node_repl]
+command = "C:/current-runtime/node_repl.exe"
+
+[mcp_servers.computer-use]
+type = "stdio"
+command = "./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+args = ["mcp"]
+cwd = "."
+enabled = false
+
+[mcp_servers.keep]
+command = "keep"
+"#;
+        let doc = apply(RouteWrite::Default, live);
+        let servers = doc
+            .get("mcp_servers")
+            .and_then(Item::as_table_like)
+            .expect("mcp servers");
+
+        assert_eq!(
+            servers
+                .get("node_repl")
+                .and_then(|entry| entry.get("command"))
+                .and_then(Item::as_str),
+            Some("C:/current-runtime/node_repl.exe")
+        );
+        assert_eq!(
+            servers
+                .get("computer-use")
+                .and_then(|entry| entry.get("command"))
+                .and_then(Item::as_str),
+            Some("./Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient")
+        );
+        assert_eq!(
+            servers
+                .get("computer-use")
+                .and_then(|entry| entry.get("enabled"))
+                .and_then(Item::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            servers
+                .get("keep")
+                .and_then(|entry| entry.get("command"))
+                .and_then(Item::as_str),
+            Some("keep")
+        );
     }
 
     fn apply_catalog(live: &str, config_path: &Path) -> DocumentMut {

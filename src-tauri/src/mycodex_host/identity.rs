@@ -31,7 +31,10 @@ pub(super) fn identity() -> Result<Value> {
         .map_err(|code| *code)?;
     Ok(json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "hostVersion": "0.5.0",
+        "vaultProtocolVersion": 1,
+        "guardedVaultWrites": true,
+        "supportsSyncAll": true,
+        "hostVersion": "0.6.2",
         "upstreamRevision": UPSTREAM,
         "sourceRevision": env!("MYCODEX_CORE_SOURCE_REVISION"),
         "sourceDirty": env!("MYCODEX_CORE_SOURCE_DIRTY") != "false",

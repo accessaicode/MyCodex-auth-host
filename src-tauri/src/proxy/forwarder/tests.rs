@@ -1010,40 +1010,60 @@ fn codex_client_fingerprint_headers_are_dropped_for_anthropic_upstreams() {
 #[test]
 fn codex_anthropic_2xx_error_envelope_is_detected_for_failover() {
     let body = br#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#;
-    assert_eq!(
-        codex_anthropic_error_envelope_message(body).as_deref(),
-        Some("overloaded_error: busy")
-    );
-    assert!(
-        codex_anthropic_error_envelope_message(br#"{"type":"message","content":[]}"#).is_none()
-    );
+    let envelope = codex_anthropic_failure_envelope(body).expect("failure envelope");
+    assert_eq!(envelope.error_type, "overloaded_error");
+    assert_eq!(envelope.message, "busy");
+    assert!(codex_anthropic_failure_envelope(br#"{"type":"message","content":[]}"#).is_none());
 }
 
 #[test]
 fn responses_2xx_failure_is_detected_for_failover() {
-    assert_eq!(
-        responses_error_envelope_message(
-            br#"{"status":"failed","error":{"type":"server_error","message":"busy"},"output":[]}"#
-        )
-        .as_deref(),
-        Some("server_error: busy")
-    );
-    assert_eq!(
-        responses_error_envelope_message(br#"{"status":"cancelled","output":[]}"#).as_deref(),
-        Some("cancelled: response generation was cancelled")
-    );
-    assert!(responses_error_envelope_message(
+    let envelope = responses_failure_envelope(
+        br#"{"status":"failed","error":{"type":"server_error","message":"busy"},"output":[]}"#,
+    )
+    .expect("failure envelope");
+    assert_eq!(envelope.error_type, "server_error");
+    assert_eq!(envelope.message, "busy");
+
+    let cancelled = responses_failure_envelope(br#"{"status":"cancelled","output":[]}"#)
+        .expect("failure envelope");
+    assert_eq!(cancelled.error_type, "cancelled");
+    assert_eq!(cancelled.message, "response generation was cancelled");
+
+    assert!(responses_failure_envelope(
         br#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}"#
     )
     .is_none());
-    assert!(responses_error_envelope_message(
-        br#"{"status":"completed","error":null,"output":[]}"#
-    )
-    .is_none());
+    assert!(
+        responses_failure_envelope(br#"{"status":"completed","error":null,"output":[]}"#).is_none()
+    );
 }
 
 #[test]
-fn responses_stream_start_semantic_failure_is_retryable() {
+fn upstream_failure_on_success_path_carries_type_and_message_at_502() {
+    let envelope = UpstreamFailureEnvelope {
+        error_type: "upstream_error".to_string(),
+        message: "Upstream service temporarily unavailable".to_string(),
+    };
+    let ProxyError::UpstreamError { status, body } = upstream_failure_on_success_path(&envelope)
+    else {
+        panic!("expected an upstream error");
+    };
+    assert_eq!(status, 502);
+    let parsed: Value =
+        serde_json::from_str(&body.expect("envelope body")).expect("valid json body");
+    assert_eq!(
+        parsed.pointer("/error/type").and_then(Value::as_str),
+        Some("upstream_error")
+    );
+    assert_eq!(
+        parsed.pointer("/error/message").and_then(Value::as_str),
+        Some("Upstream service temporarily unavailable")
+    );
+}
+
+#[test]
+fn responses_stream_start_semantic_failure_maps_to_retryable_upstream_error() {
     let created = concat!(
         "event: response.created\n",
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}"
@@ -1054,10 +1074,29 @@ fn responses_stream_start_semantic_failure_is_retryable() {
         "event: response.failed\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}}"
     );
-    assert!(matches!(
-        inspect_responses_start_event(failed),
-        Some(Err(ProxyError::TransformError(message))) if message.contains("boom")
-    ));
+    match inspect_responses_start_event(failed) {
+        Some(Err(ProxyError::UpstreamError {
+            status: 502,
+            body: Some(body),
+        })) => {
+            assert!(body.contains("\"type\":\"server_error\""));
+            assert!(body.contains("boom"));
+        }
+        other => panic!("expected an upstream 502, got {other:?}"),
+    }
+    // The upstream failure must keep failover semantics: 502 stays retryable.
+    let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+    let provider = test_provider_with_type(None);
+    assert_eq!(
+        forwarder.categorize_proxy_error(
+            &ProxyError::UpstreamError {
+                status: 502,
+                body: None,
+            },
+            &provider,
+        ),
+        ErrorCategory::Retryable
+    );
 
     let delta = concat!(
         "event: response.output_text.delta\n",
@@ -1116,9 +1155,11 @@ fn responses_stream_start_accepts_unlabelled_whole_json() {
     let failed = inspect_responses_json_document(
         r#"{"status":"failed","error":{"message":"backend unavailable"}}"#,
     );
-    assert!(
-        matches!(failed, Some(Err(ProxyError::TransformError(message))) if message.contains("backend unavailable"))
-    );
+    assert!(matches!(
+        failed,
+        Some(Err(ProxyError::UpstreamError { status: 502, body: Some(body) }))
+            if body.contains("backend unavailable")
+    ));
 }
 
 #[test]
@@ -2900,11 +2941,19 @@ mod codex_stack {
             ("chatgpt-account-id", "acct-workspace"),
             ("originator", "codex_cli_rs"),
             ("session_id", "session-1"),
+            ("session-id", "session-1"),
+            ("thread-id", "thread-1"),
+            ("conversation_id", "conversation-1"),
+            ("x-client-request-id", "request-1"),
             ("x-codex-beta-features", "remote_compaction_v2"),
             ("x-codex-turn-state", "state"),
             ("openai-beta", "responses=experimental"),
             ("x-oai-attestation", "device-proof"),
             ("x-openai-fedramp", "true"),
+            ("openai-organization", "org-1"),
+            ("openai-project", "project-1"),
+            ("version", "codex-version"),
+            ("x-responsesapi-include-timing-metrics", "true"),
         ] {
             headers.insert(
                 http::HeaderName::from_static(name),
@@ -3093,102 +3142,100 @@ mod codex_stack {
     }
 
     #[tokio::test]
-    async fn stacked_requests_drop_chatgpt_identity_but_keep_native_responses_beta_marker() {
+    async fn routing_and_stack_preserve_codex_session_headers_for_third_parties() {
         let upstream = upstream().await;
-        for api_format in ["openai_responses", "openai_chat", "anthropic"] {
-            let seen = send(
-                &forwarder(true),
-                &upstream,
-                provider(&upstream, api_format),
-                "/responses",
-                body("listed", json!([])),
-            )
-            .await;
-            for name in [
-                "chatgpt-account-id",
-                "originator",
-                "session_id",
-                "x-codex-turn-state",
-                "openai-beta",
-                "x-oai-attestation",
-                "x-openai-fedramp",
-            ] {
-                assert!(
-                    !seen.headers.contains_key(name),
-                    "{api_format}: {name} reached a third party"
-                );
-            }
-            assert_eq!(
-                seen.headers.contains_key("x-codex-beta-features"),
-                api_format == "openai_responses",
-                "{api_format}: protocol marker handling"
-            );
-            let auth = seen
-                .headers
-                .get("authorization")
-                .or_else(|| seen.headers.get("x-api-key"))
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string();
-            assert!(auth.contains("sk-third-party"), "{api_format}: {auth}");
-            assert!(!auth.contains("chatgpt"), "{api_format}: {auth}");
-        }
-
-        // Routing requests to a third party keep the session and client headers
-        // (cache keys, protocol marker) but never the ChatGPT account identity:
-        // the client may be the built-in `openai` provider carrying the login.
+        let incoming = chatgpt_headers();
         for api_format in ["openai_responses", "openai_chat"] {
+            for stack in [false, true] {
+                let mut target = provider(&upstream, api_format);
+                // Unknown Chat gateways require an explicit opt-in for this body field.
+                target.meta.as_mut().unwrap().prompt_cache_routing = Some("enabled".into());
+                let mut request = body("listed", json!([]));
+                request["prompt_cache_key"] = json!("cache-session-1");
+                let seen = send(&forwarder(stack), &upstream, target, "/responses", request).await;
+                for name in [
+                    "session_id",
+                    "session-id",
+                    "thread-id",
+                    "conversation_id",
+                    "x-client-request-id",
+                    "originator",
+                    "x-codex-turn-state",
+                    "x-codex-beta-features",
+                    "openai-beta",
+                ] {
+                    assert_eq!(
+                        seen.headers.get(name),
+                        Some(&incoming[name]),
+                        "{api_format}, stack={stack}: {name} must retain its client value"
+                    );
+                }
+                for name in [
+                    "chatgpt-account-id",
+                    "openai-organization",
+                    "openai-project",
+                    "version",
+                    "x-oai-attestation",
+                    "x-openai-fedramp",
+                    "x-responsesapi-include-timing-metrics",
+                ] {
+                    assert!(
+                        !seen.headers.contains_key(name),
+                        "{api_format}, stack={stack}: {name} reached a third party"
+                    );
+                }
+                assert_eq!(
+                    seen.headers["authorization"], "Bearer sk-third-party",
+                    "{api_format}, stack={stack}: use the target provider's credential"
+                );
+                assert_eq!(seen.body["prompt_cache_key"], "cache-session-1");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_and_stack_still_strip_codex_fingerprint_for_anthropic() {
+        let upstream = upstream().await;
+        for stack in [false, true] {
             let seen = send(
-                &forwarder(false),
+                &forwarder(stack),
                 &upstream,
-                provider(&upstream, api_format),
+                provider(&upstream, "anthropic"),
                 "/responses",
                 body("listed", json!([])),
             )
             .await;
-            for name in ["session_id", "originator", "x-codex-turn-state"] {
-                assert!(seen.headers.contains_key(name), "{api_format}: {name}");
-            }
             for name in [
+                "session_id",
+                "session-id",
+                "thread-id",
+                "conversation_id",
+                "x-client-request-id",
+                "originator",
+                "x-codex-turn-state",
+                "x-codex-beta-features",
+                "openai-beta",
                 "chatgpt-account-id",
+                "openai-organization",
+                "openai-project",
+                "version",
                 "x-oai-attestation",
                 "x-openai-fedramp",
+                "x-responsesapi-include-timing-metrics",
             ] {
                 assert!(
                     !seen.headers.contains_key(name),
-                    "{api_format}: {name} reached a third party"
+                    "stack={stack}: {name} reached an Anthropic upstream"
                 );
             }
-            let auth = seen
-                .headers
-                .get("authorization")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            assert!(auth.contains("sk-third-party"), "{api_format}: {auth}");
+            assert_eq!(seen.headers["authorization"], "Bearer sk-third-party");
         }
-        let seen = send(
-            &forwarder(false),
-            &upstream,
-            provider(&upstream, "openai_responses"),
-            "/responses",
-            body("listed", json!([])),
-        )
-        .await;
-        assert!(seen.headers.contains_key("x-codex-beta-features"));
     }
 
     #[test]
     fn chatgpt_identity_reaches_only_official_or_managed_account_upstreams() {
         let strip = |key: &str, passthrough: bool, unmanaged: bool| {
-            should_strip_codex_client_fingerprint_header(
-                key,
-                "/responses",
-                false,
-                false,
-                false,
-                passthrough,
-                unmanaged,
-            )
+            should_strip_codex_client_fingerprint_header(key, false, passthrough, unmanaged)
         };
         for key in ["chatgpt-account-id", "x-oai-attestation", "version"] {
             assert!(strip(key, false, true), "{key} to a third party");
@@ -3396,6 +3443,51 @@ mod codex_stack {
     }
 
     #[tokio::test]
+    async fn stacked_requests_honor_provider_web_search_disable() {
+        let upstream = upstream().await;
+        let function = json!({ "type": "function", "name": "shell", "parameters": {} });
+        let tool_search = json!({ "type": "tool_search", "execution": "client" });
+        let tools = json!([
+            function.clone(),
+            tool_search.clone(),
+            { "type": "web_search" }
+        ]);
+
+        for (stack, setting, strip) in [
+            (true, Some("disabled"), true),
+            (true, Some("live"), false),
+            (true, Some("cached"), false),
+            (true, None, false),
+            (false, Some("disabled"), false),
+        ] {
+            let mut target = provider(&upstream, "openai_responses");
+            if let Some(setting) = setting {
+                let config = target.settings_config["config"].as_str().unwrap();
+                target.settings_config["config"] =
+                    json!(format!("web_search = \"{setting}\"\n{config}"));
+            }
+
+            // This model and the localhost gateway are not on the rejection lists.
+            let mut request = body("deepseek-v4-pro", tools.clone());
+            request["tool_choice"] = json!({ "type": "web_search" });
+            let seen = send(&forwarder(stack), &upstream, target, "/responses", request).await;
+
+            let case = format!("stack={stack}, setting={setting:?}");
+            if strip {
+                assert_eq!(
+                    seen.body["tools"],
+                    json!([function.clone(), tool_search.clone()]),
+                    "{case}"
+                );
+                assert!(seen.body.get("tool_choice").is_none(), "{case}");
+            } else {
+                assert_eq!(seen.body["tools"], tools, "{case}");
+                assert_eq!(seen.body["tool_choice"]["type"], "web_search", "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn stacked_requests_drop_hosted_web_search_only_where_it_is_rejected() {
         let upstream = upstream().await;
         let function = json!({ "type": "function", "name": "shell", "parameters": {} });
@@ -3406,14 +3498,14 @@ mod codex_stack {
             body
         };
 
-        // GLM 的原生 Responses 网关不认托管 web_search：去掉工具和指向它的 tool_choice。
+        // MiMo 的原生 Responses 网关不认托管 web_search：去掉工具和指向它的 tool_choice。
         for endpoint in ["/responses", "/responses/compact"] {
             let seen = send(
                 &forwarder(true),
                 &upstream,
                 provider(&upstream, "openai_responses"),
                 endpoint,
-                with_choice("glm-5.2"),
+                with_choice("mimo-v2.6-pro"),
             )
             .await;
             assert_eq!(seen.body["tools"], json!([function.clone()]), "{endpoint}");
@@ -3426,13 +3518,13 @@ mod codex_stack {
             &upstream,
             provider(&upstream, "openai_responses"),
             "/responses",
-            body("glm-5.2", json!([{ "type": "web_search" }])),
+            body("mimo-v2.6-pro", json!([{ "type": "web_search" }])),
         )
         .await;
         assert!(seen.body.get("tools").is_none(), "{}", seen.body);
 
         // 对照：支持的上游、路由请求都原样转发。
-        for (stack, model) in [(true, "deepseek-v4-pro"), (false, "glm-5.2")] {
+        for (stack, model) in [(true, "deepseek-v4-pro"), (false, "mimo-v2.6-pro")] {
             let seen = send(
                 &forwarder(stack),
                 &upstream,
@@ -3743,6 +3835,36 @@ mod codex_stack {
             error.error,
             ProxyError::UpstreamError { status: 400, .. }
         ));
+        assert_eq!(upstream.seen.lock().await.len(), 2);
+    }
+
+    /// 经 LiteLLM 转发的 Bedrock 验不了别家的推理密文（#10421）：同样去掉推理条目，只重试一次。
+    #[tokio::test]
+    async fn litellm_bedrock_invalid_encrypted_reasoning_is_retried_once() {
+        let rejection = (
+            400,
+            json!({ "error": {
+                "message": "litellm.BadRequestError: BedrockException - {\"error\":{\"message\":\"invalid encrypted reasoning\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"validation_error\"}}",
+                "type": null, "param": null, "code": "400"
+            } }),
+        );
+        let upstream = scripted_upstream(vec![rejection.clone(), response_ok()]).await;
+        forward_codex(&forwarder(true), provider(&upstream, "openai_responses"))
+            .await
+            .map_err(|error| error.error)
+            .expect("retried");
+        let seen = upstream.seen.lock().await;
+        assert_eq!(seen.len(), 2);
+        assert!(carries_reasoning(&seen[0]));
+        assert!(!carries_reasoning(&seen[1]));
+        drop(seen);
+
+        let upstream = scripted_upstream(vec![rejection.clone(), rejection]).await;
+        assert!(
+            forward_codex(&forwarder(true), provider(&upstream, "openai_responses"))
+                .await
+                .is_err()
+        );
         assert_eq!(upstream.seen.lock().await.len(), 2);
     }
 

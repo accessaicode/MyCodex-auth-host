@@ -11,7 +11,9 @@ $manifestName = 'mycodex-auth-host.manifest.json'
 $upstream = '768eec9ca94db629f086e8c01ca91e2f63bb273d'
 
 function Assert-Identity($Identity) {
-    if ($Identity.protocolVersion -ne 3 -or $Identity.hostVersion -cne '0.5.0' -or
+    if ($Identity.vaultProtocolVersion -ne 1 -or $Identity.guardedVaultWrites -isnot [bool] -or -not $Identity.guardedVaultWrites -or
+        $Identity.supportsSyncAll -isnot [bool] -or -not $Identity.supportsSyncAll -or
+        $Identity.protocolVersion -ne 3 -or $Identity.hostVersion -cne '0.6.2' -or
         $Identity.upstreamRevision -cne $upstream -or
         $Identity.sourceRevision -cnotmatch '^[0-9a-f]{40}$' -or
         $Identity.sourceDirty -isnot [bool] -or
@@ -62,6 +64,9 @@ $manifest = [ordered]@{
     schemaVersion = 1
     hostVersion = $identity.hostVersion
     protocolVersion = $identity.protocolVersion
+    vaultProtocolVersion = $identity.vaultProtocolVersion
+    guardedVaultWrites = $identity.guardedVaultWrites
+    supportsSyncAll = $identity.supportsSyncAll
     upstreamRevision = $identity.upstreamRevision
     sourceRevision = $identity.sourceRevision
     sourceDirty = $identity.sourceDirty

@@ -142,15 +142,18 @@ pub fn set_mcp_servers_map(
 
         // 分别收集 startup 和 tool timeout，未设置时使用默认值
         let startup_ms = extract_timeout(&mut obj, "startup_timeout_sec", 1000)
-            .or_else(|| extract_timeout(&mut obj, "startup_timeout_ms", 1))
-            .unwrap_or(DEFAULT_STARTUP_MS);
+            .or_else(|| extract_timeout(&mut obj, "startup_timeout_ms", 1));
         let tool_ms = extract_timeout(&mut obj, "tool_timeout_sec", 1000)
-            .or_else(|| extract_timeout(&mut obj, "tool_timeout_ms", 1))
-            .unwrap_or(DEFAULT_TOOL_MS);
+            .or_else(|| extract_timeout(&mut obj, "tool_timeout_ms", 1));
 
-        // 取最大值作为 Gemini timeout
-        let final_timeout = startup_ms.max(tool_ms);
-        obj.insert("timeout".to_string(), Value::Number(final_timeout.into()));
+        // 取最大值作为 Gemini timeout；都没写时保留 Gemini 自己的 timeout
+        // （MyCodex：整表写回时，其他服务器的 timeout 不应被默认值覆盖）
+        if startup_ms.is_some() || tool_ms.is_some() || !obj.contains_key("timeout") {
+            let final_timeout = startup_ms
+                .unwrap_or(DEFAULT_STARTUP_MS)
+                .max(tool_ms.unwrap_or(DEFAULT_TOOL_MS));
+            obj.insert("timeout".to_string(), Value::Number(final_timeout.into()));
+        }
 
         out.insert(id.clone(), Value::Object(obj));
     }
