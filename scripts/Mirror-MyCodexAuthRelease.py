@@ -13,13 +13,13 @@ SOURCE = "accessaicode/MyCodex-auth-host"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="Published auth-core-vX.Y.Z tag")
-    parser.add_argument("--mirror-root", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "MyCodex-auth-gitcode")
+    parser.add_argument("--mirror-root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="Override the checkout containing scripts/mirror_release.py")
     parser.add_argument("--check-source", action="store_true")
     args = parser.parse_args()
     tool = args.mirror_root / "scripts" / "mirror_release.py"
     if not tool.is_file():
-        parser.error("Supply the GitCode distribution checkout using --mirror-root")
+        parser.error("Missing scripts/mirror_release.py in the selected checkout")
     spec = importlib.util.spec_from_file_location("gitcode_mirror", tool)
     mirror = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mirror)
